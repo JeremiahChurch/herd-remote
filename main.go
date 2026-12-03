@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -262,20 +263,52 @@ func machineParam(w http.ResponseWriter, r *http.Request) (Machine, bool) {
 	return m, true
 }
 
-// handleMachines lists the spawn targets: this box plus every enabled saved machine.
+// handleMachines lists the spawn targets: herdr classic's enabled saved machines, and
+// herdr-core's added machines (hc_machines). This box is implied for both.
 func handleMachines(w http.ResponseWriter, r *http.Request) {
 	if !methodGuard(w, r, http.MethodGet) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"machines": Machines()})
+	hcMachines := []HCMachine{}
+	if hcEnabled() {
+		hcMachines = sortedHCMachines()
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"machines": Machines(), "hc": hcEnabled(), "hc_machines": hcMachines,
+	})
+}
+
+// handleAlerts reads (GET) or sets (POST {enabled}) the push alert toggle.
+func handleAlerts(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+	case http.MethodPost:
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+			apiError(w, http.StatusBadRequest, "bad body")
+			return
+		}
+		if alertsEnvOff() {
+			apiError(w, http.StatusConflict, "alerts are off on the server (HERD_REMOTE_ALERTS=0)")
+			return
+		}
+		if err := setAlertsEnabled(body.Enabled); err != nil {
+			apiError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	default:
+		apiError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"enabled": alertsEnabled(), "configured": webhookURL() != "", "server_off": alertsEnvOff(),
+	})
 }
 
 func handleFolders(w http.ResponseWriter, r *http.Request) {
 	if !methodGuard(w, r, http.MethodGet) {
-		return
-	}
-	m, ok := machineParam(w, r)
-	if !ok {
 		return
 	}
 	var (
@@ -283,7 +316,32 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 		home   string
 		agents []string // nil = this box (all agents assumed present)
 		err    error
+		m      Machine
 	)
+	if r.URL.Query().Get("backend") == "hc" {
+		if !hcEnabled() {
+			apiError(w, http.StatusBadRequest, "herdr-core is off on this server (HERD_REMOTE_HC=0)")
+			return
+		}
+		hm := r.URL.Query().Get("machine")
+		if err := lookupHCMachine(hm); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if hm != "" {
+			if dirs, home, agents, err = HCRemoteFolders(hm); err != nil {
+				apiError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+			writeFolders(w, dirs, home, agents)
+			return
+		}
+	} else {
+		var ok bool
+		if m, ok = machineParam(w, r); !ok {
+			return
+		}
+	}
 	if m.ID == "" {
 		dirs, err = Folders()
 		home, _ = os.UserHomeDir()
@@ -294,6 +352,10 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	writeFolders(w, dirs, home, agents)
+}
+
+func writeFolders(w http.ResponseWriter, dirs []string, home string, agents []string) {
 	// present ~-relative for compactness on a phone
 	rel := make([]map[string]string, 0, len(dirs))
 	for _, d := range dirs {
@@ -359,6 +421,9 @@ func handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Resume     string `json:"resume"`
 		Machine    string `json:"machine"`
 		Background bool   `json:"background"`
+		// Backend is "hc" (herdr-core) or "herdr" (herdr classic, through herd-spawn).
+		// Unset means herdr-core for Claude and Codex, herdr classic for the rest.
+		Backend string `json:"backend"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		apiError(w, http.StatusBadRequest, "bad body")
@@ -380,6 +445,40 @@ func handleSpawn(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+	backend := body.Backend
+	if backend == "" {
+		backend = "herdr"
+		if hcEnabled() && (body.Agent == "" || hcSpawnAgents[body.Agent]) {
+			backend = "hc"
+		}
+	}
+	switch backend {
+	case "hc":
+		if !hcEnabled() {
+			apiError(w, http.StatusBadRequest, "herdr-core is off on this server (HERD_REMOTE_HC=0)")
+			return
+		}
+		agent := body.Agent
+		if agent == "" {
+			agent = "claude"
+		}
+		addr, err := HCSpawn(body.Machine, body.Dir, body.Prompt, body.Model, body.Effort, agent, name, body.Resume)
+		if err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		machine, _ := hcSplit(addr)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"result": "started " + agent + " in herdr-core terminal " + addr, "workspace_id": addr, "pane_id": addr,
+			"agent": agent, "dir": body.Dir, "label": name, "backend": "hc",
+			"machine": machine, "machine_label": machine,
+		})
+		return
+	case "herdr":
+	default:
+		apiError(w, http.StatusBadRequest, "unknown backend")
+		return
 	}
 	m, err := lookupMachine(body.Machine)
 	if err != nil {
@@ -403,26 +502,28 @@ func handleSpawn(w http.ResponseWriter, r *http.Request) {
 	// Also stamp the pane/agent border so the name shows everywhere in herdr.
 	if name != "" && pane != "" {
 		_, _ = herdrOn(m.ID, "pane", "rename", pane, name)
-		_, _ = herdrOn(m.ID, "agent", "rename", pane, name)
+		_, _ = herdrOn(m.ID, "agent", "rename", pane, herdrAgentName(name))
 	}
 	label := name
 	writeJSON(w, http.StatusOK, map[string]string{
 		"result": out, "workspace_id": wid, "pane_id": pane,
-		"agent": body.Agent, "dir": body.Dir, "label": label,
+		"agent": body.Agent, "dir": body.Dir, "label": label, "backend": "herdr",
 		"machine": m.ID, "machine_label": m.Label,
 	})
 }
 
-// /api/sessions/{pane-or-wid}/{action}?machine=<id>
+// /api/sessions/{pane-or-wid}/{action}?machine=<id>, or ?backend=hc for herdr-core,
+// where the id is the escaped terminal address (t7 or machine%2Ft7).
 func handleSessionAction(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/api/sessions/")
-	parts := strings.SplitN(rest, "/", 2)
-	if len(parts) < 2 {
+	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/api/sessions/")
+	i := strings.LastIndex(rest, "/")
+	if i < 0 {
 		apiError(w, http.StatusBadRequest, "need /{id}/{action}")
 		return
 	}
-	id, action := parts[0], parts[1]
-	if !reHerdrID.MatchString(id) {
+	id, err := url.PathUnescape(rest[:i])
+	action := rest[i+1:]
+	if err != nil {
 		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
@@ -432,6 +533,27 @@ func handleSessionAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if !methodGuard(w, r, http.MethodPost) {
+		return
+	}
+	switch r.URL.Query().Get("backend") {
+	case "hc":
+		if !hcEnabled() {
+			apiError(w, http.StatusBadRequest, "herdr-core is off on this server (HERD_REMOTE_HC=0)")
+			return
+		}
+		if !reHcAddr.MatchString(id) {
+			apiError(w, http.StatusBadRequest, "bad id")
+			return
+		}
+		handleHCAction(w, r, id, action)
+		return
+	case "", "herdr":
+	default:
+		apiError(w, http.StatusBadRequest, "unknown backend")
+		return
+	}
+	if !reHerdrID.MatchString(id) {
+		apiError(w, http.StatusBadRequest, "bad id")
 		return
 	}
 	m, ok := machineParam(w, r)
@@ -531,6 +653,86 @@ func handleSessionAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleHCAction runs one session action on a herdr-core terminal. The address carries
+// its machine, so there is no ?machine= here.
+func handleHCAction(w http.ResponseWriter, r *http.Request, addr, action string) {
+	switch action {
+	case "read":
+		text, err := HCRead(addr)
+		if err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"text": text})
+
+	case "prompt":
+		var body struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+			apiError(w, http.StatusBadRequest, "bad body")
+			return
+		}
+		if err := HCSendPrompt(addr, body.Text); err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "key":
+		var body struct {
+			Key string `json:"key"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+			apiError(w, http.StatusBadRequest, "bad body")
+			return
+		}
+		if _, ok := hcKeyNames[body.Key]; !ok {
+			apiError(w, http.StatusBadRequest, fmt.Sprintf("key not allowed: %q", body.Key))
+			return
+		}
+		if err := HCSendKey(addr, body.Key); err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	case "rename":
+		var body struct {
+			Label string `json:"label"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+			apiError(w, http.StatusBadRequest, "bad body")
+			return
+		}
+		agent, err := HCRename(addr, body.Label)
+		if err == errBusy || err == errRenameRunning {
+			apiError(w, http.StatusConflict, err.Error())
+			return
+		}
+		var pending errLabelsPending
+		if errors.As(err, &pending) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": agent, "warning": err.Error()})
+			return
+		}
+		if err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": agent})
+
+	case "close":
+		if err := HCClose(addr); err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		apiError(w, http.StatusNotFound, "unknown action")
+	}
+}
+
 func handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -561,7 +763,7 @@ func main() {
 		log.Printf("WARNING: no password set. Set HERD_REMOTE_PASSWORD or write %s/password", configDir())
 	}
 
-	startNameSync()
+	startWatchers()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleIndex)
@@ -574,6 +776,7 @@ func main() {
 	mux.HandleFunc("/api/spawn", requireAuth(handleSpawn))
 	mux.HandleFunc("/api/models", requireAuth(handleModels))
 	mux.HandleFunc("/api/machines", requireAuth(handleMachines))
+	mux.HandleFunc("/api/alerts", requireAuth(handleAlerts))
 	mux.HandleFunc("/api/messages", requireAuth(handleMessages))
 	mux.HandleFunc("/api/messages/", requireAuth(handleMessage))
 

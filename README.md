@@ -1,6 +1,8 @@
 # herd-remote
 
-A tiny phone-friendly web control surface for [herdr](https://herdr.dev) sessions.
+A tiny phone-friendly web control surface for [herdr](https://herdr.dev) sessions, on both
+herdr-core (the `hc` server behind the Herdr desktop app) and herdr classic (the `herdr` TUI
+server).
 
 Spawn a new agent session in any folder, see which sessions are **idle / working /
 blocked**, read a session's screen, and do the minimal interactions that matter from
@@ -8,8 +10,79 @@ your phone: approve/deny a prompt, interrupt a hang, `/clear`, send a prompt, re
 or kill a session. Built for the case where you're away from the keyboard and a Codex,
 Claude, Hermes, or Muse session is stuck waiting on you.
 
-It's a single Go binary that shells out to the `herdr` socket-API CLI (and the
-`herd-spawn` helper). No daemon of its own beyond an HTTP server; herdr does the work.
+It's a single Go binary that shells out to the `hc` and `herdr` CLIs (and the `herd-spawn`
+helper). No daemon of its own beyond an HTTP server; herdr does the work.
+
+## Two backends: herdr-core and herdr classic
+
+Both servers can run on the same machine at once, and herd-remote shows both.
+
+- **Session list** - one list. Each card carries a `core` (herdr-core) or `classic` tag, plus
+  the machine for a remote session. herdr-core lists its own connected machines (`hc machine
+  ls`); their terminals are addressed `machine/t7`. A server that is down only adds a warning
+  line, so the other one's sessions stay visible.
+- **What counts as a session** - on herdr-core, a live terminal running an agent: one that
+  reports its status (Claude reports as `claude-code`), or a known agent program. A terminal
+  whose agent exited back to its shell drops off the list.
+- **Detail view** - works the same on both. On herdr-core:
+  - read is `hc read`, screen only. `hc read` has no color output, so herdr-core sessions show
+    plain text. Reading history from a full-screen agent would scroll it under someone typing in
+    the desktop app, so herd-remote never asks for history there.
+  - prompt is `hc send --force` (it answers a dialog you are looking at; hc still waits for an
+    unsent draft in the desktop app).
+  - keys go through `hc keys` with the same server-side allowlist. herdr-core also gets
+    **Shift+Tab** in the key picker: hc sends a real back-tab, so it cycles Claude's permission
+    mode, which herdr classic cannot.
+  - rename types the agent's own `/rename` (refused while busy) and sets the terminal label
+    `herd.name`. The desktop app's tab shows the agent's title, so it follows the rename.
+  - kill is `hc kill` then `hc rm`, so no finished terminal is left behind.
+- **Spawn** - a **Runs in** picker chooses herdr-core (the default) or herdr classic, and the
+  machine row lists that backend's machines. herdr-core spawns run
+  `hc run --bg --no-parent --cwd <dir> [--on <machine>] [--name <name>]` with explicit
+  commands, since shell aliases like `ccd` are not available there:
+  `claude --dangerously-skip-permissions [--model M] [--name <label>]` and
+  `codex --yolo [-m M] [-c model_reasoning_effort=E]`. Like the desktop app's own tabs, the
+  agent runs inside your login shell (so your PATH applies) and the shell stays open after the
+  agent exits. Each spawn carries a fresh `herdr.space` label: a bare `hc run` terminal stays
+  hidden in the Herdr desktop app, and the label makes the app open a new space for it, named
+  after the folder. herdr-core spawns Claude and Codex; Hermes and Muse stay on herdr classic.
+  Pick herdr classic for boxes that only run it (the R740 dev boxes).
+- **Resume** follows the Runs in choice for Claude and Codex; Hermes and Muse resume on herdr
+  classic.
+
+## Push alerts
+
+herd-remote can tell your phone, through a Home Assistant webhook, when an agent needs you or
+finishes a turn.
+
+- **Needs you** - a session turns blocked (a permission prompt or a question), or reports an
+  error on herdr-core, and stays that way for 3 seconds.
+- **Finished** - a session leaves working for idle or done and stays out of working for 8
+  seconds, so a pause between tool calls is not a finish. One alert per turn: the next one needs
+  a fresh working spell. A rename from the phone runs as a short turn of its own and sends nothing.
+- herdr-core is followed live through `hc events`. herdr classic has no event stream, so it is
+  read from the 5-second listing the name sync uses; a turn shorter than that is still caught
+  when herdr marks it `done` (finished and not looked at yet), but not when someone was watching
+  the pane.
+- Sessions open when the server starts send nothing until they change. herd-remote's own test
+  sessions (named `hrtest-*`) never alert.
+
+Each alert is a JSON POST to the URL in `~/.config/herd-remote/ha_webhook_url` (mode 0600; the
+URL is never logged):
+
+```json
+{"title": "<session name> needs you",
+ "message": "<machine>, <folder>\n<the agent's status note, or the last line or two on screen>",
+ "url": "http://10.10.69.99:8787/?b=hc&id=t7",
+ "tag": "herd-hc-t7"}
+```
+
+The title ends in `needs you` or `finished`. The link opens that session's detail view (after
+the login page, if the phone is logged out). The tag names the session (`herd-hc-t7`; a remote or
+herdr classic session adds a short hash so two never share one), so a newer alert for it can
+replace the older one on the phone. With no webhook file, alerts are off and everything else
+runs. The bell in the session list header turns alerts off and on for the server (it writes or
+removes `~/.config/herd-remote/alerts_off`); `HERD_REMOTE_ALERTS=0` turns them off for good.
 
 ## What it does
 
@@ -22,7 +95,9 @@ It's a single Go binary that shells out to the `herdr` socket-API CLI (and the
   and the phone remembers the choice.
 - **Name sync** - a herdr panel follows its agent's session name. Claude, Codex and Muse
   write that name into the terminal title, so a `/rename` typed in the agent relabels the
-  herdr workspace, agent and pane within about 10 seconds. Only a change counts: panels
+  herdr workspace, agent and pane within about 10 seconds (herdr only takes lowercase slugs for
+  agent names, so the agent label reads `my-task` where the workspace says `My task`). Only a
+  change counts: panels
   open when the server starts keep their names until their agent's name next changes, and a
   name typed straight into herdr stays until then too. A workspace holding more than one
   agent keeps its own name. Automatic names count as changes too: a Codex thread's
@@ -230,10 +305,19 @@ Set-NetFirewallRule -DisplayName 'WSL-Expose 8787' -RemoteAddress '10.10.69.AA',
 |---|---|---|
 | Listen address | `HERD_REMOTE_ADDR` | `127.0.0.1:8787` |
 | Password | `HERD_REMOTE_PASSWORD` | else `~/.config/herd-remote/password` |
+| herdr-core backend | `HERD_REMOTE_HC=0` turns it off | on |
+| Push alerts | `HERD_REMOTE_ALERTS=0` turns them off | on when the webhook file exists |
+| Webhook URL file | `HERD_REMOTE_WEBHOOK_FILE` | `~/.config/herd-remote/ha_webhook_url` |
+| Alert link base | `HERD_REMOTE_PUBLIC_URL` | `http://10.10.69.99:8787` |
+| Sessions that never alert | `HERD_REMOTE_ALERT_SKIP` (a Go regexp on the name) | `(?i)^hrtest` |
+| Name sync | `HERD_REMOTE_NAME_SYNC=0` turns it off | on |
 
 `~/.config/herd-remote/secret` is a generated HMAC key; deleting it logs everyone out.
 
 ## API (all under a session cookie except `/api/login`)
+
+Session routes take `?machine=<id>` for a herdr classic machine, or `?backend=hc` for a
+herdr-core terminal, whose id is its escaped address (`t7`, `jc-devbox%2Ft7`).
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -241,17 +325,20 @@ Set-NetFirewallRule -DisplayName 'WSL-Expose 8787' -RemoteAddress '10.10.69.AA',
 | GET | `/api/sessions` | list agent sessions |
 | GET | `/api/sessions/{pane}/read?lines=N` | screen text |
 | POST | `/api/sessions/{pane}/prompt` | `{text}` typed + Enter |
-| POST | `/api/sessions/{pane}/key` | `{key}` one allowed control key |
+| POST | `/api/sessions/{pane}/key` | `{key}` one allowed control key (`Shift+Tab` on herdr-core only) |
 | POST | `/api/sessions/{wid}/rename` | `{label,pane}` agent rename command + herdr labels (409 while busy) |
-| POST | `/api/sessions/{wid}/close` | kill workspace |
+| POST | `/api/sessions/{wid}/close` | kill workspace (herdr-core: kill and remove the terminal) |
 | GET | `/api/folders` | spawn target folders |
 | GET | `/api/history?dir=&limit=` | past sessions (all agents) for resume |
 | GET | `/api/history?id=` | every session (all agents, no recency cap) whose id starts with `id` |
-| POST | `/api/spawn` | `{dir,name,prompt,model,effort,agent,resume,background}` |
+| POST | `/api/spawn` | `{dir,name,prompt,model,effort,agent,resume,machine,backend,background}`; `backend` is `hc` or `herdr` |
+| GET | `/api/machines` | herdr classic machines, and herdr-core's as `hc_machines` |
+| GET/POST | `/api/alerts` | push alert state; POST `{enabled}` turns them on or off |
 
 ## Requirements
 
-- `herdr` and `herd-spawn` on `PATH` (this repo assumes `~/.local/bin`).
+- `hc` (herdr-core 0.1.22 or later), `herdr` and `herd-spawn` on `PATH` (this repo assumes
+  `~/.local/bin`). Either server may be missing; its sessions are then left out.
 - Go 1.18+ to build.
 - `python3` on `PATH` for the Hermes and Muse resume lists - their sessions live in
   WAL-mode SQLite stores, and reading them through python3's stdlib keeps this binary

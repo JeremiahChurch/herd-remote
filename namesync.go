@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -147,37 +146,9 @@ func (ns *nameSyncer) tick(sessions []Session, answered map[string]bool) []renam
 	return out
 }
 
-// startNameSync runs the loop for the life of the server. HERD_REMOTE_NAME_SYNC=0
-// turns it off.
-func startNameSync() {
-	if os.Getenv("HERD_REMOTE_NAME_SYNC") == "0" {
-		log.Printf("name sync: off (HERD_REMOTE_NAME_SYNC=0)")
-		return
-	}
-	go func() {
-		ns := newNameSyncer()
-		for {
-			sessions, statuses, err := ListSessions()
-			if err == nil {
-				answered := map[string]bool{"": true}
-				for _, m := range statuses {
-					if m.Error == "" {
-						answered[m.ID] = true
-					}
-				}
-				for _, a := range ns.tick(sessions, answered) {
-					if err := renamePanel(a); err != nil {
-						ns.failed(a)
-						log.Printf("name sync: %s %s -> %q: %v", a.Machine, a.PaneID, a.Label, err)
-					} else {
-						log.Printf("name sync: %s %s -> %q", a.Machine, a.PaneID, a.Label)
-					}
-				}
-			}
-			time.Sleep(nameSyncInterval)
-		}
-	}()
-}
+// The loop itself is classicLoop in alerts.go: one herdr classic listing every
+// nameSyncInterval feeds both the name sync and the alerts. HERD_REMOTE_NAME_SYNC=0
+// turns the name sync off.
 
 // renamePanel puts a name on the agent and pane labels, and on the workspace when the
 // workspace holds only this agent (a shared workspace keeps its own name). Any failed
@@ -191,7 +162,7 @@ func renamePanel(a renameAction) error {
 			return err
 		}
 	}
-	if _, err := herdrOn(a.Machine, "agent", "rename", a.PaneID, a.Label); err != nil {
+	if _, err := herdrOn(a.Machine, "agent", "rename", a.PaneID, herdrAgentName(a.Label)); err != nil {
 		return fmt.Errorf("agent label: %w", err)
 	}
 	if _, err := herdrOn(a.Machine, "pane", "rename", a.PaneID, a.Label); err != nil {
@@ -352,9 +323,12 @@ func RenameSession(machine, workspaceID, paneID, label string) (string, error) {
 		return "", errRenameRunning
 	}
 	current := newLabelGen(key)
+	quiet := Session{Backend: "herdr", Machine: machine, PaneID: paneID}
+	quietNextFinish(quiet) // the rename's own turn
 	err := SendPrompt(machine, paneID, cmd+" "+label)
 	mu.Unlock()
 	if err != nil {
+		unquiet(quiet)
 		return "", err
 	}
 	// The agent is renamed now. Name sync cannot repair the herdr labels for Hermes (its

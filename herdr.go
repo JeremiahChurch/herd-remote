@@ -29,6 +29,10 @@ const (
 // Pane and workspace ids are scoped to one herdr server, so a session is identified by
 // (Machine, PaneID): the Shop PC and this box can both have a w2:p1.
 type Session struct {
+	// Backend is "herdr" (herdr classic: the herdr TUI server) or "hc" (herdr-core, the
+	// Herdr desktop app's server). For "hc", PaneID and WorkspaceID are both the terminal
+	// address (t7 or machine/t7) and Machine is the hc machine name.
+	Backend      string `json:"backend"`
 	Machine      string `json:"machine"`       // saved herdr machine id; "" = this box
 	MachineLabel string `json:"machine_label"` // that machine's label, e.g. "Shop PC"
 	WorkspaceID  string `json:"workspace_id"`
@@ -48,6 +52,8 @@ type Session struct {
 	// changes, so a higher number means this pane started or stopped more recently.
 	// Only comparable between sessions on the same machine.
 	StateSeq int64 `json:"state_seq"`
+	// StatusMsg is an hc program's own note on its status ("2 shells still running").
+	StatusMsg string `json:"status_msg,omitempty"`
 }
 
 // run executes a herdr subcommand and returns raw stdout.
@@ -217,11 +223,84 @@ type readResp struct {
 	} `json:"result"`
 }
 
-// ListSessions gathers agent sessions from this box and every enabled saved machine.
-// A local failure is an error (herdr itself is down); a remote failure only drops that
-// machine's sessions and is reported in the returned statuses, so an offline Shop PC
-// never blanks the phone's list.
+// ListSessions gathers agent sessions from both backends: herdr classic on this box and
+// every enabled saved machine, and herdr-core (which lists its connected machines
+// itself). One backend failing only adds a status line, so a stopped herdr classic
+// server never blanks the herdr-core sessions or the other way round. Only both failing
+// is an error.
 func ListSessions() ([]Session, []MachineStatus, error) {
+	var (
+		hcSess    []Session
+		hcStat    []MachineStatus
+		hcErr     error
+		wg        sync.WaitGroup
+		hcRunning = hcEnabled()
+	)
+	if hcRunning {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hcSess, hcStat, hcErr = ListHCSessions(remoteListTimeout)
+		}()
+	}
+	out, statuses, err := ListClassicSessions()
+	wg.Wait()
+	if err != nil {
+		if !hcRunning || hcErr != nil {
+			return nil, nil, err
+		}
+		statuses = append(statuses, MachineStatus{ID: "herdr", Label: "herdr classic", Error: err.Error()})
+	}
+	if hcRunning {
+		if hcErr != nil {
+			statuses = append(statuses, MachineStatus{ID: "hc", Label: "herdr-core", Error: hcErr.Error()})
+		} else {
+			out = append(out, hcSess...)
+			statuses = append(statuses, hcStat...)
+		}
+	}
+	sortSessions(out)
+	return out, statuses, nil
+}
+
+// sortSessions orders the list: blocked first (needs attention), then working, idle and
+// done; within a status herdr classic before herdr-core, this box before remote
+// machines, then by nav number.
+func sortSessions(out []Session) {
+	rank := func(st string) int {
+		switch st {
+		case "blocked", "error":
+			return 0
+		case "working":
+			return 1
+		case "idle":
+			return 2
+		case "done":
+			return 3
+		default:
+			return 4
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := rank(out[i].Status), rank(out[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		if out[i].Backend != out[j].Backend {
+			return out[i].Backend != "hc" // herdr classic first
+		}
+		if out[i].Machine != out[j].Machine {
+			return out[i].Machine < out[j].Machine // "" (local) sorts first
+		}
+		return out[i].Number < out[j].Number
+	})
+}
+
+// ListClassicSessions gathers herdr classic sessions from this box and every enabled
+// saved machine. A local failure is an error (herdr itself is down); a remote failure
+// only drops that machine's sessions and is reported in the returned statuses, so an
+// offline Shop PC never blanks the phone's list.
+func ListClassicSessions() ([]Session, []MachineStatus, error) {
 	machines := Machines()
 	type res struct {
 		sessions []Session
@@ -252,33 +331,7 @@ func ListSessions() ([]Session, []MachineStatus, error) {
 		}
 		statuses = append(statuses, st)
 	}
-
-	// Sort: blocked first (needs attention), then working, then local before remote,
-	// then by nav number.
-	rank := func(st string) int {
-		switch st {
-		case "blocked":
-			return 0
-		case "working":
-			return 1
-		case "idle":
-			return 2
-		case "done":
-			return 3
-		default:
-			return 4
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri, rj := rank(out[i].Status), rank(out[j].Status)
-		if ri != rj {
-			return ri < rj
-		}
-		if out[i].Machine != out[j].Machine {
-			return out[i].Machine < out[j].Machine // "" (local) sorts first
-		}
-		return out[i].Number < out[j].Number
-	})
+	sortSessions(out)
 	return out, statuses, nil
 }
 
@@ -317,6 +370,7 @@ func listOn(m Machine, timeout time.Duration) ([]Session, error) {
 			cwd = a.Cwd
 		}
 		s := Session{
+			Backend:      "herdr",
 			Machine:      m.ID,
 			MachineLabel: m.Label,
 			WorkspaceID:  a.WorkspaceID,
@@ -365,7 +419,8 @@ func agentTitle(agent, title, cwd string) string {
 	}
 	kept := make([]string, 0, len(parts))
 	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" && !dirs[p] {
+		// "[ . ] Action Required" is Codex's status item, not part of the name.
+		if p = strings.TrimSpace(p); p != "" && !dirs[p] && !strings.HasPrefix(p, "[") {
 			kept = append(kept, p)
 		}
 	}
@@ -509,10 +564,25 @@ func Rename(machine, workspaceID, paneID, label string) error {
 	}
 	// Agent + pane labels are best-effort (a pane may have no live agent).
 	if paneID != "" {
-		_, _ = herdrOn(machine, "agent", "rename", paneID, label)
+		_, _ = herdrOn(machine, "agent", "rename", paneID, herdrAgentName(label))
 		_, _ = herdrOn(machine, "pane", "rename", paneID, label)
 	}
 	return nil
+}
+
+// herdrAgentName turns a label into a name `herdr agent rename` accepts: herdr 0.9 wants
+// 1-32 of lowercase letters, digits, '-' and '_', starting with a letter. The workspace
+// and pane keep the readable label; only the agent label is slugged.
+func herdrAgentName(label string) string {
+	s := hcName(label)
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		s = "a-" + s
+		if len(s) > 32 {
+			s = s[:32]
+		}
+		s = strings.TrimRight(s, "-_")
+	}
+	return s
 }
 
 // CloseWorkspace tears down a workspace (kills the session).
@@ -734,13 +804,18 @@ func RemoteFolders(m Machine) (dirs []string, home string, agents []string, err 
 	if err != nil {
 		return nil, "", nil, err
 	}
+	return parseRemoteFolders(m.Label, out)
+}
+
+// parseRemoteFolders reads remoteFoldersSh's output: home, folders, then agent lines.
+func parseRemoteFolders(where string, out []byte) (dirs []string, home string, agents []string, err error) {
 	skip := map[string]bool{
 		"node_modules": true, "vendor": true,
 		"AppData": true, "Android": true, "Downloads": true, "downloads": true,
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) == 0 || !strings.HasPrefix(lines[0], "/") {
-		return nil, "", nil, fmt.Errorf("unexpected folder listing from %s", m.Label)
+		return nil, "", nil, fmt.Errorf("unexpected folder listing from %s", where)
 	}
 	home = lines[0]
 	for _, l := range lines[1:] {
