@@ -95,7 +95,9 @@ removes `~/.config/herd-remote/alerts_off`); `HERD_REMOTE_ALERTS=0` turns them o
   and the phone remembers the choice.
 - **Name sync** - a herdr panel follows its agent's session name. Claude, Codex and Muse
   write that name into the terminal title, so a `/rename` typed in the agent relabels the
-  herdr workspace, agent and pane within about 10 seconds. Only a change counts: panels
+  herdr workspace, agent and pane within about 10 seconds (herdr only takes lowercase slugs for
+  agent names, so the agent label reads `my-task` where the workspace says `My task`). Only a
+  change counts: panels
   open when the server starts keep their names until their agent's name next changes, and a
   name typed straight into herdr stays until then too. A workspace holding more than one
   agent keeps its own name. Automatic names count as changes too: a Codex thread's
