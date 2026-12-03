@@ -118,8 +118,8 @@ func TestHCAgentArgv(t *testing.T) {
 		{"claude", "", "", "", "", "", []string{"claude", "--dangerously-skip-permissions"}},
 		{"claude", "opus", "", "my task", "", "-rf do it", []string{"claude", "--dangerously-skip-permissions", "--model", "opus", "--name", "my task", "--", "-rf do it"}},
 		{"claude", "opus", "", "x", "5f31ce02-aaaa-bbbb", "", []string{"claude", "--dangerously-skip-permissions", "--resume", "5f31ce02-aaaa-bbbb"}},
-		{"codex", "gpt-6.1-sol", "high", "x", "", "go", []string{"codex", "--yolo", "-m", "gpt-6.1-sol", "-c", "model_reasoning_effort=high", "--", "go"}},
-		{"codex", "", "", "", "019c8760-1234-5678", "", []string{"codex", "--yolo", "resume", "019c8760-1234-5678"}},
+		{"codex", "gpt-6.1-sol", "high", "x", "", "go", []string{"codex", "--yolo", "--remote", "unix://", "-m", "gpt-6.1-sol", "-c", "model_reasoning_effort=high", "--", "go"}},
+		{"codex", "", "", "", "019c8760-1234-5678", "", []string{"codex", "--yolo", "--remote", "unix://", "resume", "019c8760-1234-5678"}},
 	}
 	for _, c := range cases {
 		got, err := hcAgentArgv(c.agent, c.model, c.effort, c.name, c.resume, c.prompt)
