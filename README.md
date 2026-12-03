@@ -78,8 +78,9 @@ URL is never logged):
 ```
 
 The title ends in `needs you` or `finished`. The link opens that session's detail view (after
-the login page, if the phone is logged out). The tag names the session, so a newer alert for it
-can replace the older one on the phone. With no webhook file, alerts are off and everything else
+the login page, if the phone is logged out). The tag names the session (`herd-hc-t7`; a remote or
+herdr classic session adds a short hash so two never share one), so a newer alert for it can
+replace the older one on the phone. With no webhook file, alerts are off and everything else
 runs. The bell in the session list header turns alerts off and on for the server (it writes or
 removes `~/.config/herd-remote/alerts_off`); `HERD_REMOTE_ALERTS=0` turns them off for good.
 

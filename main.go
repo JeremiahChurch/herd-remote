@@ -319,6 +319,10 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 		m      Machine
 	)
 	if r.URL.Query().Get("backend") == "hc" {
+		if !hcEnabled() {
+			apiError(w, http.StatusBadRequest, "herdr-core is off on this server (HERD_REMOTE_HC=0)")
+			return
+		}
 		hm := r.URL.Query().Get("machine")
 		if err := lookupHCMachine(hm); err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
@@ -533,6 +537,10 @@ func handleSessionAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Query().Get("backend") {
 	case "hc":
+		if !hcEnabled() {
+			apiError(w, http.StatusBadRequest, "herdr-core is off on this server (HERD_REMOTE_HC=0)")
+			return
+		}
 		if !reHcAddr.MatchString(id) {
 			apiError(w, http.StatusBadRequest, "bad id")
 			return

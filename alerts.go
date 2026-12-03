@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net/http"
 	"net/url"
@@ -139,11 +140,12 @@ type trackedSession struct {
 	sawWorking bool // a working spell since the last finished alert: a finish may alert
 	pending    alertKind
 	since      time.Time
-	seq        int64 // herdr classic's state_change_seq when last seen
+	seq        int64     // herdr classic's state_change_seq when last seen
+	turnStart  time.Time // when the current turn was first seen (working, or a missed turn's done)
 }
 
-// quietTurns holds sessions whose next finish is the phone's own doing (a rename typed
-// the agent's rename command, which runs as a short turn): key -> until when.
+// quietTurns holds sessions whose next turn is the phone's own doing (a rename typed the
+// agent's rename command, which runs as a short turn): key -> when it was typed.
 var quietTurns = struct {
 	sync.Mutex
 	m map[string]time.Time
@@ -152,23 +154,47 @@ var quietTurns = struct {
 const quietTurnFor = 30 * time.Second
 
 // quietNextFinish swallows the finished alert of a turn the phone is about to start
-// itself. Call it before typing the command.
-func quietNextFinish(s Session) {
+// itself. Call it before typing the command; a finish whose turn began earlier still
+// alerts.
+func quietNextFinish(s Session) { quietNextFinishAt(s, time.Now()) }
+
+func quietNextFinishAt(s Session, at time.Time) {
 	quietTurns.Lock()
-	quietTurns.m[alertKey(s)] = time.Now().Add(quietTurnFor)
+	for k, t := range quietTurns.m {
+		if at.Sub(t) > quietTurnFor+finishedDelay {
+			delete(quietTurns.m, k)
+		}
+	}
+	quietTurns.m[alertKey(s)] = at
 	quietTurns.Unlock()
 }
 
-// takeQuiet reports whether a finish at now is one the phone started, and uses it up.
-func takeQuiet(key string, now time.Time) bool {
+// unquiet drops a quiet marker whose command was never sent.
+func unquiet(s Session) {
+	quietTurns.Lock()
+	delete(quietTurns.m, alertKey(s))
+	quietTurns.Unlock()
+}
+
+// takeQuiet reports whether a finished turn that began at turnStart is one the phone
+// started, and uses the marker up. A turn that began before the command keeps its alert
+// and leaves the marker for the rename's own turn.
+func takeQuiet(key string, turnStart, now time.Time) bool {
 	quietTurns.Lock()
 	defer quietTurns.Unlock()
-	until, ok := quietTurns.m[key]
+	at, ok := quietTurns.m[key]
 	if !ok {
 		return false
 	}
+	if now.Sub(at) > quietTurnFor+finishedDelay {
+		delete(quietTurns.m, key)
+		return false
+	}
+	if turnStart.Before(at) {
+		return false
+	}
 	delete(quietTurns.m, key)
-	return now.Before(until.Add(finishedDelay))
+	return true
 }
 
 // alertTracker decides which status changes become alerts. Safe for concurrent use.
@@ -205,6 +231,7 @@ func (t *alertTracker) observeLocked(s Session, now time.Time) {
 			// Open when watching began: take it as it is. A turn already running still
 			// gets its finished alert.
 			ts.s, ts.status, ts.sawWorking, ts.seq = s, s.Status, s.Status == "working", s.StateSeq
+			ts.turnStart = now
 			return
 		}
 	}
@@ -215,13 +242,13 @@ func (t *alertTracker) observeLocked(s Session, now time.Time) {
 		// listings. Its "done" means a finished turn nobody has looked at, so done again
 		// with a newer state_change_seq is another finished turn.
 		if s.Backend == "herdr" && s.Status == "done" && prevSeq != 0 && s.StateSeq != prevSeq && ts.pending == "" {
-			ts.pending, ts.since = kindFinished, now
+			ts.pending, ts.since, ts.turnStart = kindFinished, now, now
 		}
 		return
 	}
 	switch {
 	case s.Status == "working":
-		ts.sawWorking, ts.pending = true, ""
+		ts.sawWorking, ts.pending, ts.turnStart = true, "", now
 	case needsYou(s.Status):
 		ts.pending, ts.since = kindNeedsYou, now
 	case stopped(s.Status):
@@ -233,6 +260,9 @@ func (t *alertTracker) observeLocked(s Session, now time.Time) {
 		// On herdr classic a turn short enough to fall between two listings shows up
 		// only as the arrival of "done" (finished, not yet looked at).
 		missedTurn := s.Backend == "herdr" && s.Status == "done" && prev != "done"
+		if missedTurn && !ts.sawWorking {
+			ts.turnStart = now
+		}
 		if ts.sawWorking || missedTurn {
 			ts.pending, ts.since = kindFinished, now
 		}
@@ -267,6 +297,7 @@ func (t *alertTracker) forget(s Session) {
 	t.mu.Lock()
 	delete(t.sessions, alertKey(s))
 	t.mu.Unlock()
+	unquiet(s)
 }
 
 // prime marks a scope as listed, so sessions that appear in it later are new ones.
@@ -297,7 +328,7 @@ func (t *alertTracker) due(now time.Time) []pendingAlert {
 		ts.pending = ""
 		if kind == kindFinished {
 			ts.sawWorking = false
-			if takeQuiet(alertKey(ts.s), now) {
+			if takeQuiet(alertKey(ts.s), ts.turnStart, now) {
 				continue
 			}
 		}
@@ -320,7 +351,9 @@ type alertPayload struct {
 var reTagStrip = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 
 // alertTag identifies the session for Home Assistant (a newer alert for the same
-// session replaces the older one on the phone).
+// session replaces the older one on the phone). A local hc terminal reads herd-hc-t7.
+// Anywhere else the readable part loses characters (machine names, the ':' in a herdr
+// pane id), so a short hash of the full key keeps two sessions from sharing a tag.
 func alertTag(s Session) string {
 	id := s.PaneID
 	if s.Backend != "hc" && s.Machine != "" {
@@ -330,7 +363,13 @@ func alertTag(s Session) string {
 		}
 		id = m + "-" + id
 	}
-	return "herd-" + s.Backend + "-" + strings.Trim(reTagStrip.ReplaceAllString(id, "-"), "-")
+	clean := strings.Trim(reTagStrip.ReplaceAllString(id, "-"), "-")
+	if clean != id {
+		h := fnv.New32a()
+		h.Write([]byte(alertKey(s)))
+		clean += fmt.Sprintf("-%08x", h.Sum32())
+	}
+	return "herd-" + s.Backend + "-" + clean
 }
 
 // sessionLink is the phone URL that opens this session's detail view.
@@ -338,8 +377,13 @@ func sessionLink(s Session) string {
 	q := url.Values{}
 	q.Set("b", s.Backend)
 	q.Set("id", s.PaneID)
-	if s.Backend != "hc" && s.Machine != "" {
-		q.Set("m", s.Machine)
+	if s.Backend != "hc" {
+		if s.Machine != "" {
+			q.Set("m", s.Machine)
+		}
+		if s.WorkspaceID != "" && s.WorkspaceID != s.PaneID {
+			q.Set("w", s.WorkspaceID) // rename and kill act on the workspace
+		}
 	}
 	return publicURL() + "/?" + q.Encode()
 }
@@ -447,7 +491,12 @@ func screenFor(s Session) string {
 	return text
 }
 
-var alertHTTP = &http.Client{Timeout: 10 * time.Second}
+// alertHTTP never follows a redirect: a redirect would hand the webhook URL (and its
+// secret id) to another host in a Referer header, or repost the alert there.
+var alertHTTP = &http.Client{
+	Timeout:       10 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // postAlert sends one payload. Errors never carry the URL: *url.Error is unwrapped.
 func postAlert(target string, p alertPayload) error {
@@ -794,7 +843,15 @@ func followHCEvents(t *alertTracker) error {
 			st.terms[addr] = &ft
 			term = &ft
 		}
-		if s, ok := hcSession(*term); ok {
+		s, ok := hcSession(*term)
+		if !ok {
+			// No agent any more (it exited back to its shell): stop tracking it, so a
+			// pending alert from before cannot fire.
+			m, _ := hcSplit(addr)
+			t.forget(Session{Backend: "hc", Machine: m, PaneID: addr})
+			continue
+		}
+		{
 			// A machine with no terminals in the snapshot was never primed; prime it now,
 			// so its new sessions count as new and only fresh changes alert.
 			t.prime(alertScope(s))

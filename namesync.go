@@ -323,10 +323,12 @@ func RenameSession(machine, workspaceID, paneID, label string) (string, error) {
 		return "", errRenameRunning
 	}
 	current := newLabelGen(key)
-	quietNextFinish(Session{Backend: "herdr", Machine: machine, PaneID: paneID}) // the rename's own turn
+	quiet := Session{Backend: "herdr", Machine: machine, PaneID: paneID}
+	quietNextFinish(quiet) // the rename's own turn
 	err := SendPrompt(machine, paneID, cmd+" "+label)
 	mu.Unlock()
 	if err != nil {
+		unquiet(quiet)
 		return "", err
 	}
 	// The agent is renamed now. Name sync cannot repair the herdr labels for Hermes (its

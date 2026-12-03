@@ -484,12 +484,14 @@ func HCRename(addr, label string) (string, error) {
 			return "", errRenameRunning
 		}
 		// The rename runs as a short turn; its finish is not news.
-		quietNextFinish(Session{Backend: "hc", Machine: hcMachineOf(addr), PaneID: addr})
+		quiet := Session{Backend: "hc", Machine: hcMachineOf(addr), PaneID: addr}
+		quietNextFinish(quiet)
 		// No --force: if the agent turned blocked since the check, hc refuses rather
 		// than answer its dialog with the rename command.
 		_, err := hcRun(cliTimout, "send", "--", addr, cmd+" "+label)
 		mu.Unlock()
 		if err != nil {
+			unquiet(quiet)
 			return "", err
 		}
 	}

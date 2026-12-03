@@ -1211,7 +1211,9 @@ function takeDeepLink(sessions){
   if(found)return found;
   // Not listed (it may have just ended): open it anyway; the read will say what happened.
   const machine=b==='hc'?(id.includes('/')?id.slice(0,id.lastIndexOf('/')):''):m;
-  return {backend:b==='hc'?'hc':'herdr',pane_id:id,workspace_id:id,machine,machine_label:machine,label:id,name:'',status:'unknown',cwd:''};
+  // A herdr classic link carries the workspace id too (w), which rename and kill act on.
+  const wid=b==='hc'?id:(q.get('w')||id);
+  return {backend:b==='hc'?'hc':'herdr',pane_id:id,workspace_id:wid,machine,machine_label:machine,label:id,name:'',status:'unknown',cwd:''};
 }
 
 async function boot(){

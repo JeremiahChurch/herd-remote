@@ -100,7 +100,7 @@ func TestAlertTrackerSkipAndQuiet(t *testing.T) {
 	// A phone rename's own turn finishes quietly; the next real turn alerts.
 	s := asess("hc", "t6", "idle")
 	step(tr, &now, s, time.Second)
-	quietNextFinish(s)
+	quietNextFinishAt(s, now)
 	step(tr, &now, withStatus(s, "working"), time.Second)
 	if got := kinds(step(tr, &now, withStatus(s, "done"), 9*time.Second)); got != "" {
 		t.Errorf("rename turn alerted: %q", got)
@@ -108,6 +108,19 @@ func TestAlertTrackerSkipAndQuiet(t *testing.T) {
 	step(tr, &now, withStatus(s, "working"), time.Second)
 	if got := kinds(step(tr, &now, withStatus(s, "done"), 9*time.Second)); got != "t6 finished" {
 		t.Errorf("turn after rename: %q", got)
+	}
+	// A real finish still waiting out its delay when the rename is typed keeps its alert;
+	// the rename's own turn after it stays quiet.
+	step(tr, &now, withStatus(s, "working"), time.Second)
+	step(tr, &now, withStatus(s, "done"), 2*time.Second)
+	quietNextFinishAt(s, now)
+	if got := kinds(tr.due(now.Add(7 * time.Second))); got != "t6 finished" {
+		t.Errorf("older finish swallowed: %q", got)
+	}
+	now = now.Add(8 * time.Second)
+	step(tr, &now, withStatus(s, "working"), time.Second)
+	if got := kinds(step(tr, &now, withStatus(s, "idle"), 9*time.Second)); got != "" {
+		t.Errorf("rename turn after a pending finish alerted: %q", got)
 	}
 }
 
@@ -179,15 +192,24 @@ func TestBuildPayload(t *testing.T) {
 		Label: "checker", Agent: "claude", Cwd: "/srv/app", StatusMsg: "replied ok"}
 	p := buildPayload(pendingAlert{Kind: kindFinished, Session: s}, "ignored when there is a status note")
 	want := alertPayload{Title: "checker finished", Message: "jc-devbox, /srv/app\nreplied ok",
-		URL: "http://10.10.69.99:8787/?b=hc&id=jc-devbox%2Ft2", Tag: "herd-hc-jc-devbox-t2"}
-	if p != want {
+		URL: "http://10.10.69.99:8787/?b=hc&id=jc-devbox%2Ft2", Tag: p.Tag}
+	if p != want || !strings.HasPrefix(p.Tag, "herd-hc-jc-devbox-t2-") {
 		t.Errorf("got %+v\nwant %+v", p, want)
 	}
-	c := Session{Backend: "herdr", Machine: "6a3031c5b0493838", MachineLabel: "Shop PC", PaneID: "w16:p1", Agent: "codex", Cwd: "/x"}
+	c := Session{Backend: "herdr", Machine: "6a3031c5b0493838", MachineLabel: "Shop PC", PaneID: "w16:p1", WorkspaceID: "w16", Agent: "codex", Cwd: "/x"}
 	p = buildPayload(pendingAlert{Kind: kindNeedsYou, Session: c}, "Allow it?\n› 1. Yes\n")
-	if p.Title != "codex needs you" || p.Message != "Shop PC, /x\nAllow it?" || p.Tag != "herd-herdr-6a3031c5-w16-p1" ||
-		p.URL != "http://10.10.69.99:8787/?b=herdr&id=w16%3Ap1&m=6a3031c5b0493838" {
+	if p.Title != "codex needs you" || p.Message != "Shop PC, /x\nAllow it?" || !strings.HasPrefix(p.Tag, "herd-herdr-6a3031c5-w16-p1-") ||
+		p.URL != "http://10.10.69.99:8787/?b=herdr&id=w16%3Ap1&m=6a3031c5b0493838&w=w16" {
 		t.Errorf("classic payload: %+v", p)
+	}
+	// A local hc terminal keeps the plain tag; look-alike machine names do not collide.
+	if got := alertTag(Session{Backend: "hc", PaneID: "t7"}); got != "herd-hc-t7" {
+		t.Errorf("local tag: %q", got)
+	}
+	a := alertTag(Session{Backend: "hc", Machine: "dev.one", PaneID: "dev.one/t7"})
+	b := alertTag(Session{Backend: "hc", Machine: "dev-one", PaneID: "dev-one/t7"})
+	if a == b {
+		t.Errorf("tags collide: %q", a)
 	}
 }
 
@@ -205,6 +227,17 @@ func TestPostAlert(t *testing.T) {
 		t.Fatalf("post: %v, got %+v", err, got)
 	}
 	srv.Close()
+	// A redirect is not followed (it would pass the URL on in a Referer) and counts as a failure.
+	followed := false
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { followed = true }))
+	defer dest.Close()
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+	if err := postAlert(redir.URL+"/api/webhook/secret-id", p); err == nil || followed {
+		t.Errorf("redirect: err %v, followed %v", err, followed)
+	}
 	// A failed post never repeats the URL (it holds the webhook's secret id).
 	err := postAlert(srv.URL+"/api/webhook/secret-id", p)
 	if err == nil || strings.Contains(err.Error(), "secret-id") || strings.Contains(err.Error(), srv.URL) {
