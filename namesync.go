@@ -162,7 +162,7 @@ func renamePanel(a renameAction) error {
 			return err
 		}
 	}
-	if _, err := herdrOn(a.Machine, "agent", "rename", a.PaneID, a.Label); err != nil {
+	if _, err := herdrOn(a.Machine, "agent", "rename", a.PaneID, herdrAgentName(a.Label)); err != nil {
 		return fmt.Errorf("agent label: %w", err)
 	}
 	if _, err := herdrOn(a.Machine, "pane", "rename", a.PaneID, a.Label); err != nil {

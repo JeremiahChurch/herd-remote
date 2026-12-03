@@ -180,3 +180,16 @@ func TestSortSessionsMixesBackends(t *testing.T) {
 		t.Errorf("got %v want %v", got, want)
 	}
 }
+
+func TestHerdrAgentName(t *testing.T) {
+	for in, want := range map[string]string{
+		"Follow prod9 study brief": "follow-prod9-study-brief",
+		"herd-remote core":         "herd-remote-core",
+		"2026 plan":                "a-2026-plan",
+		"...":                      "a",
+	} {
+		if got := herdrAgentName(in); got != want {
+			t.Errorf("herdrAgentName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

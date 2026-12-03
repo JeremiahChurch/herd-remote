@@ -564,10 +564,25 @@ func Rename(machine, workspaceID, paneID, label string) error {
 	}
 	// Agent + pane labels are best-effort (a pane may have no live agent).
 	if paneID != "" {
-		_, _ = herdrOn(machine, "agent", "rename", paneID, label)
+		_, _ = herdrOn(machine, "agent", "rename", paneID, herdrAgentName(label))
 		_, _ = herdrOn(machine, "pane", "rename", paneID, label)
 	}
 	return nil
+}
+
+// herdrAgentName turns a label into a name `herdr agent rename` accepts: herdr 0.9 wants
+// 1-32 of lowercase letters, digits, '-' and '_', starting with a letter. The workspace
+// and pane keep the readable label; only the agent label is slugged.
+func herdrAgentName(label string) string {
+	s := hcName(label)
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		s = "a-" + s
+		if len(s) > 32 {
+			s = s[:32]
+		}
+		s = strings.TrimRight(s, "-_")
+	}
+	return s
 }
 
 // CloseWorkspace tears down a workspace (kills the session).

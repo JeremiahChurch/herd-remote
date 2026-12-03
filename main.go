@@ -502,7 +502,7 @@ func handleSpawn(w http.ResponseWriter, r *http.Request) {
 	// Also stamp the pane/agent border so the name shows everywhere in herdr.
 	if name != "" && pane != "" {
 		_, _ = herdrOn(m.ID, "pane", "rename", pane, name)
-		_, _ = herdrOn(m.ID, "agent", "rename", pane, name)
+		_, _ = herdrOn(m.ID, "agent", "rename", pane, herdrAgentName(name))
 	}
 	label := name
 	writeJSON(w, http.StatusOK, map[string]string{
