@@ -52,6 +52,7 @@
   .idle{background:var(--idle)} .working{background:var(--working)}
   .blocked{background:var(--blocked);animation:pulse 1s infinite}
   .done{background:var(--done)} .unknown{background:var(--unknown)}
+  .error{background:var(--blocked);animation:pulse 1s infinite}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
   .meta{flex:1;min-width:0}
   .meta .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -64,6 +65,11 @@
   .badge.st-blocked{color:var(--blocked);border-color:var(--blocked)}
   .badge.st-done{color:var(--done);border-color:var(--done)}
   .badge.st-unknown{color:var(--unknown);border-color:var(--unknown)}
+  .badge.st-error{color:var(--blocked);border-color:var(--blocked)}
+  /* which server runs the session: herdr-core (the desktop app) or herdr classic */
+  .beTag{font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:1px 5px;
+    margin-right:4px;white-space:nowrap}
+  .beTag.core{color:#79c0ff;border-color:#1f4f82}
   .agentTag{font-size:10px;color:var(--muted)}
   /* sessions on a saved herdr machine (Shop PC etc.) carry its label; local ones carry none */
   .machTag{font-size:10px;color:#e3b341;border:1px solid #6b5517;border-radius:6px;padding:1px 5px;
@@ -177,6 +183,7 @@
 <div id="listView" class="view hidden">
   <header>
     <h1>Sessions</h1><span class="sp"></span>
+    <button id="alertBtn" onclick="toggleAlerts()" aria-label="Push alerts" title="Push alerts">🔔</button>
     <button onclick="showMessages()" aria-label="Messages" title="Messages">✉<span id="msgBadge" class="badge">?</span></button>
     <button onclick="showResume()">↩ Resume</button>
     <button onclick="showSpawn()">＋ Spawn</button>
@@ -203,6 +210,7 @@
     <button onclick="renameCur()">✎</button>
   </header>
   <div class="metabar">
+    <span class="beTag" id="dBackend"></span>
     <span class="machTag hidden" id="dMachine"></span>
     <span class="badge" id="dAgent"></span>
     <span class="pid" id="dPane"></span>
@@ -258,11 +266,18 @@
     <h1>Spawn</h1>
   </header>
   <div class="scrollwrap"><div class="wrap">
+    <div id="backendRow" class="hidden">
+      <label class="fld">Runs in (herdr-core is the Herdr desktop app; some boxes only have herdr classic)</label>
+      <div class="seg" style="padding:0">
+        <button id="beCore" onclick="setSpawnBackend('hc')">herdr-core</button>
+        <button id="beClassic" onclick="setSpawnBackend('herdr')">herdr classic</button>
+      </div>
+    </div>
     <div id="machineRow" class="hidden">
       <label class="fld">Machine</label>
       <div class="seg" id="machineSeg" style="padding:0"></div>
     </div>
-    <label class="fld">Session name (optional; labels the herdr window + this list)</label>
+    <label class="fld">Session name (optional; names the session in herdr and this list)</label>
     <input id="spawnName" class="list-input" placeholder="e.g. failing-simplemdm-test"
       autocapitalize="off" autocomplete="off" spellcheck="false">
     <label class="fld">Folder - pick below, or type any path (even hidden, e.g. ~/.ssh)</label>
@@ -353,7 +368,7 @@ let cur=null, folders=[], pollTimer=null, refreshLoop=null, reading=false, copyM
 // Has the open session painted real scrollback yet? Distinguishes "first read hasn't
 // landed" from "a later poll blipped", so a transient failure never wipes good output.
 let painted=false;
-const STATUSES=['idle','working','blocked','done','unknown'];
+const STATUSES=['idle','working','blocked','error','done','unknown'];
 const $=id=>document.getElementById(id);
 function show(view){if(!['messagesView','messageDetailView'].includes(view))stopMessagePoll();for(const v of ['login','listView','detailView','spawnView','resumeView','messagesView','messageDetailView'])$(v).classList.add('hidden');$(view).classList.remove('hidden');}
 let toastTimer=null;
@@ -382,11 +397,15 @@ async function api(path,opts){
 
 // Pane and workspace ids are per herdr server, so every session call names its machine
 // ("" = this box). sessURL builds /api/sessions/{id}/{action} with that attached.
+// A herdr-core (hc) session's id is its terminal address, which names its own machine
+// (t7 or jc-devbox/t7), so it carries ?backend=hc instead of ?machine=.
+function isHC(s){return !!s&&s.backend==='hc';}
 function sessURL(s,id,action,query){
-  const q=new URLSearchParams(query||{});if(s&&s.machine)q.set('machine',s.machine);
+  const q=new URLSearchParams(query||{});
+  if(isHC(s))q.set('backend','hc');else if(s&&s.machine)q.set('machine',s.machine);
   const qs=q.toString();
   return `/api/sessions/${encodeURIComponent(id)}/${action}`+(qs?'?'+qs:'');}
-function sameSess(a,b){return !!a&&!!b&&a.pane_id===b.pane_id&&(a.machine||'')===(b.machine||'');}
+function sameSess(a,b){return !!a&&!!b&&a.pane_id===b.pane_id&&(a.machine||'')===(b.machine||'')&&isHC(a)===isHC(b);}
 
 // ---------- ANSI -> HTML (basic SGR: 16 colors + 256 + truecolor, bold/underline/inverse) ----------
 const ANSI_FG={30:'#484f58',31:'#ff7b72',32:'#3fb950',33:'#d29922',34:'#58a6ff',35:'#bc8cff',36:'#39c5cf',37:'#b1bac4',
@@ -440,7 +459,7 @@ async function refresh(){refreshMessageBadge();try{const j=await api('/api/sessi
 // The list keeps its status sections (blocked, working, idle, done) whatever the sort;
 // the picker only orders cards inside a section. The server sends sidebar order, so
 // "nav" keeps it as is. The choice is a per-phone convenience, so localStorage is fine.
-const STATUS_RANK={blocked:0,working:1,idle:2,done:3};
+const STATUS_RANK={blocked:0,error:0,working:1,idle:2,done:3};
 const SORTS=['nav','recent','name','folder'];
 let lastSessions=[],lastMachines=[];
 let listSort=(()=>{try{const v=localStorage.getItem('listSort');return SORTS.includes(v)?v:'nav';}catch(e){return 'nav';}})();
@@ -451,8 +470,9 @@ function sortSessions(list){
   const cmp=(a,b)=>a.localeCompare(b,undefined,{sensitivity:'base',numeric:true});
   const byName=(a,b)=>cmp(sessName(a),sessName(b))||cmp(shortCwd(a.cwd),shortCwd(b.cwd));
   const byFolder=(a,b)=>cmp(shortCwd(a.cwd),shortCwd(b.cwd))||cmp(sessName(a),sessName(b));
-  // state_seq only means something within one herdr server, so recency stays per machine.
-  const byRecent=(a,b)=>((a.machine||'')<(b.machine||'')?-1:(a.machine||'')>(b.machine||'')?1:0)||((b.state_seq||0)-(a.state_seq||0));
+  // state_seq only means something within one server, so recency stays per backend and machine.
+  const srv=s=>(isHC(s)?'hc:':'')+(s.machine||'');
+  const byRecent=(a,b)=>(srv(a)<srv(b)?-1:srv(a)>srv(b)?1:0)||((b.state_seq||0)-(a.state_seq||0));
   const within={name:byName,folder:byFolder,recent:byRecent}[listSort];
   const idx=new Map(list.map((s,i)=>[s,i]));
   return list.slice().sort((a,b)=>((STATUS_RANK[a.status]??4)-(STATUS_RANK[b.status]??4))
@@ -461,7 +481,7 @@ function sortSessions(list){
 // Every word must appear somewhere: the herdr name, the agent's own session name,
 // the folder, the agent, the machine, or the pane id.
 function sessMatches(s,words){
-  const hay=[s.label,s.name,s.title,s.cwd,shortCwd(s.cwd),s.agent,s.machine_label,s.pane_id].filter(Boolean).join(' ').toLowerCase();
+  const hay=[s.label,s.name,s.title,s.cwd,shortCwd(s.cwd),s.agent,s.machine_label,s.pane_id,isHC(s)?'core herdr-core':'classic'].filter(Boolean).join(' ').toLowerCase();
   return words.every(w=>hay.includes(w));
 }
 function renderCards(sessions,machines){lastSessions=sessions||[];lastMachines=machines||[];paintCards();}
@@ -483,12 +503,13 @@ function paintCards(){
     d.innerHTML=`<span class="dot ${st}"></span>
       <div class="meta"><div class="t">${escHtml(s.label||s.name||'-')} ${pid}</div>
       <div class="s">${escHtml(shortCwd(s.cwd))}</div></div>
-      <div style="text-align:right"><div class="agentTag">${machTag(s)}${escHtml(s.agent||'')}</div>
+      <div style="text-align:right"><div class="agentTag">${beTag(s)}${machTag(s)}${escHtml(s.agent||'')}</div>
       <div class="badge st-${st}">${escHtml(s.status||'?')}</div></div>`;
     c.appendChild(d);
   }
 }
 function machTag(s){return s.machine?`<span class="machTag">${escHtml(s.machine_label||'remote')}</span>`:'';}
+function beTag(s){return isHC(s)?'<span class="beTag core">core</span>':'<span class="beTag">classic</span>';}
 function shortCwd(p){return p?p.replace(/^\/home\/[^/]+/,'~'):'';}
 
 // ---------- navigation (History API so the browser/phone Back button works) ----------
@@ -511,7 +532,8 @@ function renderDetail(s){cur=s;show('detailView');
   $('dTitle').textContent=s.label||s.name||'session';
   $('dAgent').textContent=s.agent||'';$('dPane').textContent=s.pane_id||'';
   $('dMachine').textContent=s.machine_label||'';$('dMachine').classList.toggle('hidden',!s.machine);
-  renderCmdMenu(s.agent);
+  $('dBackend').textContent=isHC(s)?'core':'classic';$('dBackend').className='beTag'+(isHC(s)?' core':'');
+  renderCmdMenu(s.agent,isHC(s));
   $('queueBtn').classList.toggle('hidden',s.agent!=='hermes');
   const dst=STATUSES.includes(s.status)?s.status:'unknown';
   $('dStatus').textContent=s.status||'';$('dStatus').className='badge st-'+dst;
@@ -675,7 +697,7 @@ const CMD_MENU={
 };
 // Rebuilt on every detail open: optgroup hiding is unreliable in mobile select pickers,
 // so the wrong agent's effort options are never emitted rather than merely hidden.
-function renderCmdMenu(agent){
+function renderCmdMenu(agent,hc){
   const opt=(kind,v,l)=>`<option data-kind="${kind}" value="${escHtml(v)}">${escHtml(l)}</option>`;
   const grp=(label,items,kind)=>`<optgroup label="${label}">`+
     items.map(([v,l])=>opt(kind,v,l)).join('')+'</optgroup>';
@@ -683,8 +705,11 @@ function renderCmdMenu(agent){
   $('cmdSel').innerHTML='<option value="">⌘ command / key…</option>'
     +grp('slash',CMD_MENU.slash[agent]||CMD_MENU.slash.default,'cmd')
     +grp('effort',eff,'cmd')
-    +grp('keys',CMD_MENU.keys[agent]||CMD_MENU.keys.default,'key');
+    +grp('keys',(CMD_MENU.keys[agent]||CMD_MENU.keys.default).concat(hc?HC_KEYS:[]),'key');
 }
+// herdr-core sends shift+tab as one back-tab sequence, so it can cycle Claude's
+// permission mode there; herdr classic cannot (see the note above CMD_MENU).
+const HC_KEYS=[['Shift+Tab','⇧Tab · cycle permission mode']];
 // runCmd dispatches the command/key select: 'key' items reuse the allowlisted send-keys
 // path; 'cmd' items are typed as a slash-command prompt (text + Enter). Snaps back to the
 // header label after each run so the picker is a fire-and-reset control, not a mode.
@@ -705,7 +730,8 @@ async function renameCur(){if(!cur)return;const name=window.prompt('Rename sessi
     cur.label=name;$('dTitle').textContent=name;
     toast(j.warning||(j.agent?`renamed in ${j.agent} and herdr`:'renamed in herdr'));setTimeout(readScroll,600);}
   catch(e){toast(e.message);}}
-async function closeSession(){if(!cur)return;if(!confirm('Kill this session?'))return;
+async function closeSession(){if(!cur)return;
+  if(!confirm(isHC(cur)?'Kill this session? Its herdr-core terminal is removed too.':'Kill this session?'))return;
   try{await api(sessURL(cur,cur.workspace_id,'close'),{method:'POST'});toast('closed');backToList();}
   catch(e){toast(e.message);}}
 
@@ -713,28 +739,54 @@ async function closeSession(){if(!cur)return;if(!confirm('Kill this session?'))r
 function showSpawn(){navTo({view:'spawn'});}
 // spawnMachine is the saved herdr machine id to launch on ("" = this box). It sticks
 // across spawns, like the model choice. The machine row only appears once a machine is saved.
-let spawnMachine='',machines=[],machineAgents=null;
+// spawnBackend is where a spawn runs: 'hc' (herdr-core, the default, shown in the Herdr
+// desktop app) or 'herdr' (herdr classic through herd-spawn, for boxes without
+// herdr-core). Both it and the machine stick on this phone.
+let spawnMachine='',machines=[],machineAgents=null,hcMachines=[],hcOn=false;
+let spawnBackend=(()=>{try{return localStorage.getItem('spawnBackend')==='herdr'?'herdr':'hc';}catch(e){return 'hc';}})();
+// hc machines are named, herdr classic ones carry ids; both pickers use {id,label}.
+function spawnTargets(){return spawnBackend==='hc'
+  ?hcMachines.map(m=>({id:m.name,label:m.name+(m.state==='connected'?'':' ('+m.state+')')}))
+  :machines;}
 async function renderSpawn(){stopPoll();show('spawnView');$('spawnMsg').textContent='';updateLaunchBtn();loadModels();
-  try{const j=await api('/api/machines');machines=j.machines||[];}catch(e){machines=[];}
-  if(spawnMachine&&!machines.some(m=>m.id===spawnMachine))spawnMachine='';
-  renderMachineSeg();loadFolders();}
+  try{const j=await api('/api/machines');machines=j.machines||[];hcMachines=j.hc_machines||[];hcOn=!!j.hc;}
+  catch(e){machines=[];hcMachines=[];}
+  if(!hcOn)spawnBackend='herdr';
+  if(spawnMachine&&!spawnTargets().some(m=>m.id===spawnMachine))spawnMachine='';
+  renderBackendSeg();renderMachineSeg();loadFolders();}
+function setSpawnBackend(b){if(b===spawnBackend)return;spawnBackend=b;
+  try{localStorage.setItem('spawnBackend',b);}catch(e){}
+  spawnMachine='';$('folderFilter').value='';renderBackendSeg();renderMachineSeg();loadFolders();}
+function renderBackendSeg(){
+  $('backendRow').classList.toggle('hidden',!hcOn);
+  $('beCore').className=spawnBackend==='hc'?'on':'';$('beClassic').className=spawnBackend==='herdr'?'on':'';
+  applyBackendModels();updateLaunchBtn();}
+// herdr-core spawns Claude and Codex; Hermes and Muse launch through herd-spawn, so their
+// entries are disabled while herdr-core is picked. Rerun after loadModels rebuilds a group.
+function applyBackendModels(){
+  const sel=$('spawnModel'),core=hcOn&&spawnBackend==='hc';
+  for(const o of sel.options)o.disabled=core&&['hermes','muse'].includes(o.dataset.agent);
+  if(selModel()&&selModel().disabled)sel.selectedIndex=0;}
 function renderMachineSeg(){
-  $('machineRow').classList.toggle('hidden',!machines.length);
+  const targets=spawnTargets();
+  $('machineRow').classList.toggle('hidden',!targets.length);
   const seg=$('machineSeg');seg.innerHTML='';
-  for(const m of [{id:'',label:'Local'}].concat(machines)){
+  for(const m of [{id:'',label:'Local'}].concat(targets)){
     const b=document.createElement('button');b.textContent=m.label;b.className=m.id===spawnMachine?'on':'';
     b.onclick=()=>{if(spawnMachine===m.id)return;spawnMachine=m.id;$('folderFilter').value='';renderMachineSeg();loadFolders();};
     seg.appendChild(b);}}
-function machineLabel(id){const m=machines.find(x=>x.id===id);return m?m.label:'';}
+function machineLabel(id){const m=spawnTargets().find(x=>x.id===id);return m?m.label:'';}
 // loadFolders pulls the picked machine's folder list (over ssh for a remote one, so it can
 // take a second) plus which agent CLIs that machine has.
 async function loadFolders(){
   const want=spawnMachine;folders=[];machineAgents=null;renderFolders();updateLaunchBtn();
   $('folder').innerHTML='<option disabled>loading folders…</option>';
-  try{const j=await api('/api/folders'+(want?'?machine='+encodeURIComponent(want):''));
-    if(want!==spawnMachine)return; // switched machines mid-request
+  const wantBe=spawnBackend,q=new URLSearchParams();
+  if(wantBe==='hc')q.set('backend','hc');if(want)q.set('machine',want);
+  try{const j=await api('/api/folders'+(q.toString()?'?'+q:''));
+    if(want!==spawnMachine||wantBe!==spawnBackend)return; // switched mid-request
     folders=j.folders||[];machineAgents=j.agents||null;renderFolders();updateLaunchBtn();}
-  catch(e){if(want!==spawnMachine)return;
+  catch(e){if(want!==spawnMachine||wantBe!==spawnBackend)return;
     $('folder').innerHTML='';toast(e.message);
     $('spawnMsg').textContent=`couldn't list folders${want?' on '+machineLabel(want):''}: ${e.message} - you can still type a path`;}}
 function renderFolders(){
@@ -764,7 +816,7 @@ async function loadModels(){
     add('',blank);
     for(const m of agentModels[agent])add(m.slug,prefix+m.name);
   }
-  updateLaunchBtn();}
+  applyBackendModels();updateLaunchBtn();}
 // renderEffort shows the effort picker for Codex and Muse, offering the picked model's own
 // levels. Blank means the agent's own default (codex config.toml, Muse settings). The
 // previous choice sticks if valid.
@@ -786,7 +838,7 @@ function selEffort(){const o=selModel();return o&&EFFORT_AGENTS[o.dataset.agent]
 const AGENT_BTN={codex:'btn-codex',hermes:'btn-hermes',muse:'btn-muse'};
 function updateLaunchBtn(){const o=selModel();if(!o)return;const b=$('launchBtn');
   renderEffort();const eff=selEffort();
-  const where=spawnMachine?' on '+machineLabel(spawnMachine):'';
+  const where=(spawnMachine?' on '+machineLabel(spawnMachine):'')+(hcOn&&spawnBackend==='herdr'?' (classic)':'');
   // A remote machine reports which agent CLIs it has; flag a missing one on the button
   // rather than block it (the probe can miss a CLI installed off the default PATH).
   const missing=machineAgents&&!machineAgents.includes(o.dataset.agent)?` (${o.dataset.agent} not found there)`:'';
@@ -804,17 +856,17 @@ async function doSpawn(){
   const o=selModel();
   const agent=o.dataset.agent, model=o.dataset.model||'', effort=selEffort();
   const name=$('spawnName').value.trim();
-  const machine=spawnMachine;
+  const machine=spawnMachine,backend=hcOn?spawnBackend:'herdr';
   $('spawnMsg').textContent=`spawning ${agent}${machine?' on '+machineLabel(machine):''}…`;
   try{const j=await api('/api/spawn',{method:'POST',body:JSON.stringify({
-    dir,agent,name,prompt:$('spawnPrompt').value,model,effort,machine,background:true})});
+    dir,agent,name,prompt:$('spawnPrompt').value,model,effort,machine,backend,background:true})});
     $('spawnMsg').textContent=j.result||'spawned';
     // start fresh: clear name, path filter, prompt (keep the model choice for repeats)
     $('spawnName').value='';$('folderFilter').value='';$('spawnPrompt').value='';
     renderFolders();
     if(j.pane_id){ // jump straight into the new session instead of back to the list
       const label=name||(dir.replace(/\/+$/,'').split('/').pop()||dir);
-      const s={workspace_id:j.workspace_id,pane_id:j.pane_id,agent,
+      const s={workspace_id:j.workspace_id,pane_id:j.pane_id,agent,backend:j.backend||'herdr',
         machine:j.machine||'',machine_label:j.machine_label||'',
         label,name:'',status:'working',cwd:dir};
       history.replaceState({view:'detail',s},'');renderDetail(s);
@@ -890,11 +942,15 @@ async function resumeSession(e){
   const dir=e.cwd||'~';
   // A Muse entry reads "session-name: title"; the short session name makes the better label.
   const name=e.agent==='muse'?(e.name||'').split(': ')[0]:(e.name||'');
+  // Resume is local. It follows the spawn form's backend choice for Claude and Codex;
+  // Hermes and Muse resume on herdr classic, which is where herd-spawn starts them.
+  const backend=['claude','codex'].includes(e.agent)&&spawnBackend==='hc'?'':'herdr';
   try{const j=await api('/api/spawn',{method:'POST',body:JSON.stringify({
-    dir,agent:e.agent,name,resume:e.id,background:true})});
+    dir,agent:e.agent,name,resume:e.id,backend,background:true})});
     toast('resuming…');
     if(j.pane_id){ // jump into the resumed session
-      const s={workspace_id:j.workspace_id,pane_id:j.pane_id,agent:e.agent,
+      const s={workspace_id:j.workspace_id,pane_id:j.pane_id,agent:e.agent,backend:j.backend||'herdr',
+        machine:j.machine||'',machine_label:j.machine_label||'',
         label:name||e.id,name:'',status:'working',cwd:dir};
       history.replaceState({view:'detail',s},'');renderDetail(s);
     }else{setTimeout(backToList,800);}
@@ -1125,9 +1181,43 @@ window.addEventListener('pageshow',refreshCurrentView);
 window.addEventListener('focus',refreshCurrentView);
 
 // ---------- boot ----------
+// ---------- push alerts toggle ----------
+// The server sends a Home Assistant alert when a session needs you or finishes a turn.
+// The bell turns that on and off for everyone (it is a server setting, not per phone).
+let alertState=null;
+function paintAlertBtn(){const b=$('alertBtn');if(!alertState){b.textContent='🔔';return;}
+  b.textContent=alertState.enabled&&alertState.configured?'🔔':'🔕';
+  b.title=alertState.server_off?'Push alerts are off on the server':!alertState.configured?'Push alerts: no webhook set up on the server':
+    alertState.enabled?'Push alerts on - tap to turn off':'Push alerts off - tap to turn on';}
+async function loadAlerts(){try{alertState=await api('/api/alerts');}catch(e){alertState=null;}paintAlertBtn();}
+async function toggleAlerts(){
+  if(!alertState)await loadAlerts();
+  if(!alertState)return;
+  if(alertState.server_off){toast('alerts are off on the server');return;}
+  if(!alertState.configured){toast('no webhook set up on the server');return;}
+  try{alertState=await api('/api/alerts',{method:'POST',body:JSON.stringify({enabled:!alertState.enabled})});
+    paintAlertBtn();toast(alertState.enabled?'push alerts on':'push alerts off');}
+  catch(e){toast(e.message);}}
+
+// ---------- deep link ----------
+// An alert links to /?b=<backend>&id=<pane or address>[&m=<herdr machine>]. Open that
+// session's detail view on top of the list, then drop the query so a reload lands on the list.
+function takeDeepLink(sessions){
+  const q=new URLSearchParams(location.search),b=q.get('b'),id=q.get('id');
+  if(!b||!id)return null;
+  history.replaceState({view:'list'},'','/');
+  const m=q.get('m')||'';
+  const found=(sessions||[]).find(s=>s.pane_id===id&&(b==='hc'?isHC(s):!isHC(s)&&(s.machine||'')===m));
+  if(found)return found;
+  // Not listed (it may have just ended): open it anyway; the read will say what happened.
+  const machine=b==='hc'?(id.includes('/')?id.slice(0,id.lastIndexOf('/')):''):m;
+  return {backend:b==='hc'?'hc':'herdr',pane_id:id,workspace_id:id,machine,machine_label:machine,label:id,name:'',status:'unknown',cwd:''};
+}
+
 async function boot(){
   try{const j=await api('/api/sessions');history.replaceState({view:'list'},'');
-    show('listView');renderCards(j.sessions||[],j.machines||[]);refreshMessageBadge();
+    show('listView');renderCards(j.sessions||[],j.machines||[]);refreshMessageBadge();loadAlerts();
+    const link=takeDeepLink(j.sessions);if(link)openDetail(link);
     if(refreshLoop)clearInterval(refreshLoop);
     refreshLoop=setInterval(()=>{if(document.visibilityState==='visible'&&!$('listView').classList.contains('hidden'))refresh();},4000);
   }catch(e){if(e.message==='unauth')show('login');}
