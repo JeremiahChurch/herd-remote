@@ -713,7 +713,7 @@ func Spawn(m Machine, dir, prompt, model, effort, agent, name, resumeID string, 
 	if effort != "" && !codexEfforts[effort] {
 		return "", fmt.Errorf("unknown effort: %q", effort)
 	}
-	args := []string{"-a", agent}
+	args := []string{"--classic", "-a", agent}
 	if background {
 		args = append(args, "-b")
 	}
