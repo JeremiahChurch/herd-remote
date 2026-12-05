@@ -565,7 +565,7 @@ func hcAgentArgv(agent, model, effort, name, resumeID, prompt string) ([]string,
 			}
 		}
 	case "codex":
-		argv = []string{"codex", "--yolo", "--remote", "unix://"} // shared daemon, so herd-msg can deliver mail
+		argv = []string{"codex", "--yolo", "--no-daemon", "--no-alt-screen"}
 		if resumeID != "" {
 			argv = append(argv, "resume", resumeID)
 		} else {
