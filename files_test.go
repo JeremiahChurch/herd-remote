@@ -199,3 +199,25 @@ func TestLoginSecureCookie(t *testing.T) {
 		t.Error("TLS terminator cookie option ignored")
 	}
 }
+
+func TestFilesAuthenticationBeforeMuxCleaning(t *testing.T) {
+	filesTestAuth(t)
+	calls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ }))
+	defer upstream.Close()
+	files, err := filesProxy(true, strings.TrimPrefix(upstream.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/files/", files)
+	handler := routeFiles(mux, files)
+	for _, path := range []string{"/files/../raw", "/files//raw", "/files/%2e%2e/raw", "/files/%2fraw", "/files/raw"} {
+		if w := filesRequest(handler, "GET", path, false, nil); w.Code != 401 {
+			t.Errorf("unauthenticated malformed file route returned %d", w.Code)
+		}
+	}
+	if calls != 0 {
+		t.Fatal("unauthenticated request reached viewer")
+	}
+}

@@ -108,3 +108,15 @@ func handleFilesConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"roots": roots})
 }
+
+// Dispatch before ServeMux canonicalizes dot segments or repeated slashes, so
+// malformed file requests also pass authentication before any redirect.
+func routeFiles(next http.Handler, files http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/files" || strings.HasPrefix(r.URL.Path, "/files/") {
+			files.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

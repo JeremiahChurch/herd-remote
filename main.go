@@ -801,7 +801,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      logRequests(mux),
+		Handler:      logRequests(routeFiles(mux, files)),
 		ReadTimeout:  20 * time.Second,
 		WriteTimeout: 45 * time.Second, // > worst-case 2x herdr CLI timeout in ListSessions
 	}
