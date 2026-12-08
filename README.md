@@ -249,8 +249,8 @@ can only send known-safe tokens to a pane.
 - **Caveat - plain HTTP:** the LAN hop is unencrypted HTTP, so the password and
   session cookie are visible to anyone who can sniff your LAN. The device-IP
   firewall scope above is the mitigation. If you want encryption, front it with a
-  reverse proxy that terminates TLS (or run it behind Tailscale) and set the cookie
-  `Secure`. Authenticated users have full terminal authority by design - only give
+  reverse proxy that terminates TLS (or run it behind Tailscale) and set
+  `HERD_REMOTE_SECURE_COOKIE=1`, or use native TLS as described below. Authenticated users have full terminal authority by design - only give
   the password to people you'd hand a keyboard.
 
 ## Quick start
@@ -407,3 +407,50 @@ After merging, run `deploy/restart.sh` from the clean main checkout used by the
 user service. It builds before replacing the binary, restarts `herd-remote.service`
 and checks that the unit is active. Set `GO` to a Go executable if needed. Development
 browser checks run a separate build on a spare port with a temporary config folder.
+
+## File viewer and HTTPS
+
+Set `HERD_REMOTE_FILES=1` to serve an optional read-only file viewer at `/files/`.
+It is off by default. `HERD_REMOTE_FILES_ADDR` defaults to `127.0.0.1:8790` and
+accepts only an IPv4 loopback address and numeric port. Run the companion viewer
+separately on that address, with `HFV_PUBLIC_BASE` set to the phone's full viewer
+URL, including `/files`. Keep its listener on loopback.
+
+Every viewer request, including images, HEAD and video byte ranges, passes the
+same session check as the terminal APIs. A signed-out request receives 401;
+log in at `/` first, then reopen the file link. An unavailable viewer returns a
+plain 502 page. Cookies and authorization headers never reach the viewer.
+The proxy validates Origin against the request's own origin before rewriting
+it to the upstream's loopback origin. Direct viewer Host and Origin checks stay
+in force. No viewer allow-list or file-opening rules are changed by this proxy.
+
+HTTP and HTTPS URLs in terminal output open in a new tab. Absolute paths under
+`$HOME/.claude/herd-briefs` and `$HOME/herd-file-viewer/demo` open through
+`/files/view?path=...` when the feature is on. To match a custom viewer allow-list,
+set `HERD_REMOTE_FILES_ROOTS` to a JSON array of absolute folders, for example
+`["/srv/reports"]`, and give the viewer the same folders with `--allow`.
+This setting only selects tappable paths; the viewer always enforces access.
+Paths in output from remote machines are interpreted on the viewer's machine.
+
+For native HTTPS, set both `HERD_REMOTE_TLS_CERT` and `HERD_REMOTE_TLS_KEY` to
+PEM file paths readable by the service. With neither set, HTTP remains the
+default. Setting just one fails startup. The same listener serves HTTPS instead
+of HTTP; it does not provide an HTTP redirect listener. Login cookies carry
+`Secure` on native TLS. A trusted HTTPS terminator can forward to loopback HTTP;
+set `HERD_REMOTE_SECURE_COOKIE=1` in that case. The application never trusts
+client-supplied forwarded headers to select the cookie or Origin scheme.
+Use a certificate trusted by the phone before using documents over the network.
+
+A private Tailscale Serve endpoint is a practical choice when both devices are
+on the tailnet: it supplies a trusted HTTPS name and forwards to herd-remote's
+loopback listener. Access rules should restrict it to the intended devices.
+An alternative is a DNS-validated certificate for a domain you control, with
+internal DNS resolving that name to the LAN hop. A private certificate authority
+also works after its root is installed on the phone. A self-signed leaf alone
+will not provide trusted playback. These are deployment choices; no DNS,
+firewall, exposure, or Tailscale changes are made by this code.
+
+Validation: `go test ./...` includes Node-based renderer injection tests (Node is
+required). To also exercise the real viewer's traversal and byte-range rules,
+run `HFV_TEST_VIEWER=/path/to/herd-file-viewer/viewer.py go test ./...` with the
+viewer's Python requirements installed.
