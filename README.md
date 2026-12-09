@@ -41,12 +41,13 @@ Both servers can run on the same machine at once, and herd-remote shows both.
   `hc run --bg --no-parent --cwd <dir> [--on <machine>] [--name <name>]` with explicit
   commands, since shell aliases like `ccd` are not available there:
   `claude --dangerously-skip-permissions [--model M] [--name <label>]` and
-  `codex --yolo [-m M] [-c model_reasoning_effort=E]`. Like the desktop app's own tabs, the
+  `codex --yolo --no-daemon --no-alt-screen [-m M] [-c model_reasoning_effort=E]`. Like the desktop app's own tabs, the
   agent runs inside your login shell (so your PATH applies) and the shell stays open after the
   agent exits. Each spawn carries a fresh `herdr.space` label: a bare `hc run` terminal stays
   hidden in the Herdr desktop app, and the label makes the app open a new space for it, named
   after the folder. herdr-core spawns Claude and Codex; Hermes and Muse stay on herdr classic.
-  Pick herdr classic for boxes that only run it (the R740 dev boxes).
+  Pick herdr classic for boxes that only run it (the R740 dev boxes). That picker passes
+  `herd-spawn --classic`, so it stays on classic when the helper defaults to core.
 - **Resume** follows the Runs in choice for Claude and Codex; Hermes and Muse resume on herdr
   classic.
 

@@ -23,6 +23,22 @@ func TestValidSpawnAgent(t *testing.T) {
 	}
 }
 
+func TestClassicSpawnSelectsClassicBackend(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "herd-spawn")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := Spawn(Machine{}, "/tmp", "hello", "", "", "claude", "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, "--classic\n-a\nclaude\n") {
+		t.Fatalf("classic picker did not select classic: %q", out)
+	}
+}
+
 // Spawn must refuse bad input before it runs herd-spawn, so these never touch herdr.
 func TestSpawnRejectsBadMuseInput(t *testing.T) {
 	cases := []struct{ agent, model, effort, resume, want string }{
