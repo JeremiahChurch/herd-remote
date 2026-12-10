@@ -414,7 +414,13 @@ function terminalLinks(text){
   const token=/(?:https?:\/\/|\/)(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/g;
   return escaped.replace(token,(match,offset)=>{
     if(offset>0&&/[\w:/]/.test(escaped[offset-1]))return match;
-    const label=match.replace(/[.,;:)\]}]+$/,'');
+    let label=match;
+    const pairs={')':'(',']':'[','}':'{'};
+    while(label){
+      const last=label.slice(-1),opening=pairs[last];
+      if(/[.,;:]/.test(last)||(opening&&label.split(last).length>label.split(opening).length))label=label.slice(0,-1);
+      else break;
+    }
     const tail=match.slice(label.length);
     const raw=label.replace(/&amp;/g,'&');
     let href;

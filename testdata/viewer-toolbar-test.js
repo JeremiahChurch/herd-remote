@@ -16,4 +16,7 @@ assert.deepEqual(Array.from(context.tableCells('| a\\|b | `x|y` |')),['a|b','`x|
 assert.equal(convert('## **Nested** heading ###'), '*Nested heading*');
 assert.equal(convert('[one](https://example.com/a?x=1&y=2)\r\n- [ ] Task'),'one (https://example.com/a?x=1&y=2)\n- [ ] Task');
 assert.equal(convert('**bold [link](https://example.com)**'), '*bold link (https://example.com)*');
+assert.equal(convert('# a*b'), '*a*b*');
+assert.equal(convert('# `a*b`'), '*`a*b`*');
+assert.equal(convert('`a*b`\n-----'), '*`a*b`*');
 console.log('Markdown conversion assertions passed');

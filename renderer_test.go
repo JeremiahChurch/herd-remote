@@ -32,6 +32,10 @@ for(const value of ['https://example.com/" onclick="alert(1)','/allowed/x" onmou
  assert(!/<(?:script|svg|img)\b/i.test(html));
  assert(!/<a[^>]+ (?:onclick|onmouseover|onfocus)=/i.test(html));
 }
+const balanced='https://en.wikipedia.org/wiki/Go_(programming_language)';
+assert(terminalLinks(balanced).includes('href="'+balanced+'"'));
+assert(terminalLinks('('+balanced+').').includes('href="'+balanced+'"'));
+assert(terminalLinks('https://example.com/a(b(c))').includes('href="https://example.com/a(b(c))"'));
 fileRoots=[];assert(!terminalLinks('/allowed/report.md').includes('<a '));
 `
 	cmd := exec.Command(node, "-e", esc+links+test)

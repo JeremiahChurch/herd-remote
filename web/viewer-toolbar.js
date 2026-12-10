@@ -1,13 +1,13 @@
 'use strict';
 // Keep code spans and fenced blocks literal while converting ordinary Markdown.
-function slackInline(text) {
+function slackInline(text, heading = false) {
   const literals = [];
   const keep = value => '\u0000' + (literals.push(value) - 1) + '\u0000';
   text = text.replace(/(`+)([\s\S]*?)\1/g, (_, ticks, code) => keep('`' + code + '`'));
   // Slack's API-only <url|label> syntax does not work on ordinary composer paste.
   text = text.replace(/!?\[([^\]]+)\]\(<?([^\s>]+)>?(?:\s+"[^"]*")?\)/g,
     (_, label, url) => keep(label + ' (' + url + ')'));
-  text = text.replace(/\*\*(.+?)\*\*|__(.+?)__/g, (_, a, b) => keep('*' + (a || b) + '*'));
+  text = text.replace(/\*\*(.+?)\*\*|__(.+?)__/g, (_, a, b) => keep(heading ? (a || b) : '*' + (a || b) + '*'));
   text = text.replace(/\*([^*\n]+)\*/g, '_$1_').replace(/~~(.+?)~~/g, '~$1~');
   for (let i = literals.length - 1; i >= 0; i--) text = text.split('\u0000' + i + '\u0000').join(literals[i]);
   return text;
@@ -54,9 +54,9 @@ function markdownForSlack(source) {
       continue;
     }
     if (/^\s{0,3}#{1,6}\s+/.test(line)) {
-      out.push('*' + slackInline(line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/\s+#+\s*$/, '')).replace(/\*/g, '') + '*');
+      out.push('*' + slackInline(line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/\s+#+\s*$/, ''), true) + '*');
     } else if (line.trim() && i + 1 < lines.length && /^\s{0,3}(?:=+|-+)\s*$/.test(lines[i + 1])) {
-      out.push('*' + slackInline(line).replace(/\*/g, '') + '*'); i++;
+      out.push('*' + slackInline(line, true) + '*'); i++;
     } else out.push(slackInline(line.replace(/^(\s*)\*\s+/, '$1- ')));
   }
   return out.join('\n');
