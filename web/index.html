@@ -407,6 +407,34 @@ function sessURL(s,id,action,query){
   return `/api/sessions/${encodeURIComponent(id)}/${action}`+(qs?'?'+qs:'');}
 function sameSess(a,b){return !!a&&!!b&&a.pane_id===b.pane_id&&(a.machine||'')===(b.machine||'')&&isHC(a)===isHC(b);}
 
+// Escape terminal text before inserting anchors. Only these generated tags become HTML.
+let fileRoots=[];
+function terminalLinks(text){
+  const escaped=escHtml(text);
+  const token=/(?:https?:\/\/|\/)(?:(?!&(?:lt|gt|quot);)[^\s<>"'`])+/g;
+  return escaped.replace(token,(match,offset)=>{
+    if(offset>0&&/[\w:/]/.test(escaped[offset-1]))return match;
+    let label=match;
+    const pairs={')':'(',']':'[','}':'{'};
+    while(label){
+      const last=label.slice(-1),opening=pairs[last];
+      if(/[.,;:]/.test(last)||(opening&&label.split(last).length>label.split(opening).length))label=label.slice(0,-1);
+      else break;
+    }
+    const tail=match.slice(label.length);
+    const raw=label.replace(/&amp;/g,'&');
+    let href;
+    if(/^https?:\/\//.test(raw)){
+      try{const u=new URL(raw);if(!u.hostname||u.username||u.password)return match;}catch(e){return match;}
+      href=label;
+    }else{
+      if(raw.includes('\\')||raw.split('/').includes('..')||!fileRoots.some(root=>raw.startsWith(root+'/')))return match;
+      href='/files/view?path='+encodeURIComponent(raw);
+    }
+    return '<a href="'+href+'" target="_blank" rel="noopener noreferrer">'+label+'</a>'+tail;
+  });
+}
+
 // ---------- ANSI -> HTML (basic SGR: 16 colors + 256 + truecolor, bold/underline/inverse) ----------
 const ANSI_FG={30:'#484f58',31:'#ff7b72',32:'#3fb950',33:'#d29922',34:'#58a6ff',35:'#bc8cff',36:'#39c5cf',37:'#b1bac4',
   90:'#6e7681',91:'#ffa198',92:'#56d364',93:'#e3b341',94:'#79c0ff',95:'#d2a8ff',96:'#56d4dd',97:'#f0f6fc'};
@@ -424,7 +452,7 @@ function ansiToHtml(s){
   const open=()=>{let f=fg,b=bg;if(inv){const t=f;f=b||'#0d1117';b=t||'#e6edf3';}
     let st='';if(f)st+='color:'+f+';';if(b)st+='background:'+b+';';if(bold)st+='font-weight:600;';if(ul)st+='text-decoration:underline;';
     return st?'<span style="'+st+'">':'<span>';};
-  const flush=()=>{if(cur){out+=open()+escHtml(cur)+'</span>';cur='';}};
+  const flush=()=>{if(cur){out+=open()+terminalLinks(cur)+'</span>';cur='';}};
   const sgr=p=>{const codes=(p===''?'0':p).split(';').map(Number);
     for(let k=0;k<codes.length;k++){const n=codes[k];
       if(n===0){fg=bg=null;bold=ul=inv=false;}
@@ -1217,6 +1245,7 @@ function takeDeepLink(sessions){
 }
 
 async function boot(){
+  try{fileRoots=(await api('/api/files-config')).roots||[];}catch(e){fileRoots=[];}
   try{const j=await api('/api/sessions');history.replaceState({view:'list'},'');
     show('listView');renderCards(j.sessions||[],j.machines||[]);refreshMessageBadge();loadAlerts();
     const link=takeDeepLink(j.sessions);if(link)openDetail(link);

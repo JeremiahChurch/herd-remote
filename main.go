@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-//go:embed web/index.html
+//go:embed web/index.html web/viewer-toolbar.js
 var webFS embed.FS
 
 var (
@@ -763,10 +763,24 @@ func main() {
 		log.Printf("WARNING: no password set. Set HERD_REMOTE_PASSWORD or write %s/password", configDir())
 	}
 
+	filesAddr := os.Getenv("HERD_REMOTE_FILES_ADDR")
+	if filesAddr == "" {
+		filesAddr = "127.0.0.1:8790"
+	}
+	files, err := filesProxy(os.Getenv("HERD_REMOTE_FILES") == "1", filesAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := filesRoots(); err != nil {
+		log.Fatal(err)
+	}
 	startWatchers()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleIndex)
+	mux.Handle("/files", files)
+	mux.Handle("/files/", files)
+	mux.HandleFunc("/api/files-config", requireAuth(handleFilesConfig))
 	mux.HandleFunc("/api/login", handleLogin)
 	mux.HandleFunc("/api/logout", handleLogout)
 	mux.HandleFunc("/api/sessions", requireAuth(handleSessions))
@@ -782,7 +796,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:         addr,
-		Handler:      logRequests(mux),
+		Handler:      logRequests(routeFiles(mux, files)),
 		ReadTimeout:  20 * time.Second,
 		WriteTimeout: 45 * time.Second, // > worst-case 2x herdr CLI timeout in ListSessions
 	}
