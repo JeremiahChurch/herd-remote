@@ -26,6 +26,11 @@ func filesProxy(enabled bool, address string) (http.Handler, error) {
 	upstream := &url.URL{Scheme: "http", Host: address}
 	proxy := &httputil.ReverseProxy{
 		Director: func(r *http.Request) {
+			desktop := desktopRequest(r)
+			r.Header.Del("X-Herd-Desktop")
+			if desktop {
+				r.Header.Set("X-Herd-Desktop", "1")
+			}
 			r.URL.Scheme, r.URL.Host = upstream.Scheme, upstream.Host
 			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/files")
 			r.URL.RawPath = ""
@@ -41,7 +46,7 @@ func filesProxy(enabled bool, address string) (http.Handler, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			r.Header.Del("Set-Cookie")
-			return nil
+			return addViewerToolbar(r, r.Request.Header.Get("X-Herd-Desktop") == "1")
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -50,6 +55,10 @@ func filesProxy(enabled bool, address string) (http.Handler, error) {
 	}
 	return requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.Path == "/files/open-folder" {
+			openViewerFolder(w, r, address, launchExplorer)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "GET or HEAD only", http.StatusMethodNotAllowed)
 			return
@@ -57,7 +66,7 @@ func filesProxy(enabled bool, address string) (http.Handler, error) {
 		// Validate the browser's origin before translating it to the loopback origin.
 		// Never trust forwarded headers from the untrusted request.
 		scheme := "http"
-		if r.TLS != nil || secureCookies() {
+		if r.TLS != nil {
 			scheme = "https"
 		}
 		if origin := r.Header.Get("Origin"); origin != "" && origin != scheme+"://"+r.Host {
@@ -71,8 +80,6 @@ func filesProxy(enabled bool, address string) (http.Handler, error) {
 		proxy.ServeHTTP(w, r)
 	}), nil
 }
-
-func secureCookies() bool { return os.Getenv("HERD_REMOTE_SECURE_COOKIE") == "1" }
 
 func filesRoots() ([]string, error) {
 	roots := []string{}

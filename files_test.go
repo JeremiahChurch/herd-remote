@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -174,30 +175,34 @@ s.serve_forever()`
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Hello") {
 		t.Error("Markdown not proxied")
 	}
-}
+	t.Setenv("HERD_REMOTE_FILES", "1")
+	t.Setenv("HERD_REMOTE_FILES_ROOTS", `["`+root+`"]`)
+	t.Setenv("WSL_DISTRO_NAME", "TestDistro")
+	odd := filepath.Join(root, "a b & O'Brien, report.md")
+	os.WriteFile(odd, []byte("# Synthetic"), 0600)
+	os.Symlink(doc, filepath.Join(root, "link.md"))
+	os.Link(doc, filepath.Join(root, "hard.md"))
+	os.WriteFile(filepath.Join(root, "secret.md"), []byte("synthetic"), 0600)
+	launches := 0
+	launch := func(_ context.Context, _ string, _ ...string) error { launches++; return nil }
+	for _, name := range []string{root + "/../outside.md", root + "-other/a.md", root + "/link.md", root + "/hard.md", root + "/secret.md", root + "/missing.md", root + "/x;touch sentinel.md"} {
+		rec := httptest.NewRecorder()
+		openViewerFolder(rec, desktopFixture("POST", "/files/open-folder?path="+url.QueryEscape(name)), "127.0.0.1:"+string(port), launch)
+		if rec.Code != 403 {
+			t.Errorf("open folder accepted %q: %d", name, rec.Code)
+		}
+	}
+	if launches != 0 {
+		t.Fatal("forbidden file launched Explorer")
+	}
+	{
+		rec := httptest.NewRecorder()
+		openViewerFolder(rec, desktopFixture("POST", "/files/open-folder?path="+url.QueryEscape(odd)), "127.0.0.1:"+string(port), launch)
+		if rec.Code != 200 || launches != 1 {
+			t.Errorf("odd filename: %d, launches %d", rec.Code, launches)
+		}
+	}
 
-func TestLoginSecureCookie(t *testing.T) {
-	filesTestAuth(t)
-	old := loginPass
-	loginPass = "fixture"
-	defer func() { loginPass = old }()
-	for _, https := range []bool{false, true} {
-		scheme := "http"
-		if https {
-			scheme = "https"
-		}
-		r := httptest.NewRequest("POST", scheme+"://example.com/api/login", strings.NewReader(`{"password":"fixture"}`))
-		w := httptest.NewRecorder()
-		handleLogin(w, r)
-		cookies := w.Result().Cookies()
-		if len(cookies) != 1 || cookies[0].Secure != https {
-			t.Error("TLS cookie Secure flag wrong")
-		}
-	}
-	t.Setenv("HERD_REMOTE_SECURE_COOKIE", "1")
-	if !secureCookies() {
-		t.Error("TLS terminator cookie option ignored")
-	}
 }
 
 func TestFilesAuthenticationBeforeMuxCleaning(t *testing.T) {

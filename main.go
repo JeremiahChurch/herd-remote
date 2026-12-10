@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-//go:embed web/index.html
+//go:embed web/index.html web/viewer-toolbar.js
 var webFS embed.FS
 
 var (
@@ -215,7 +215,6 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    signToken(exp),
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil || secureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionMaxAge / time.Second),
 	})
@@ -775,10 +774,6 @@ func main() {
 	if _, err := filesRoots(); err != nil {
 		log.Fatal(err)
 	}
-	cert, key := os.Getenv("HERD_REMOTE_TLS_CERT"), os.Getenv("HERD_REMOTE_TLS_KEY")
-	if (cert == "") != (key == "") {
-		log.Fatal("set both HERD_REMOTE_TLS_CERT and HERD_REMOTE_TLS_KEY")
-	}
 	startWatchers()
 
 	mux := http.NewServeMux()
@@ -805,16 +800,8 @@ func main() {
 		ReadTimeout:  20 * time.Second,
 		WriteTimeout: 45 * time.Second, // > worst-case 2x herdr CLI timeout in ListSessions
 	}
-	scheme := "http"
-	if cert != "" {
-		scheme = "https"
-	}
-	log.Printf("herd-remote listening on %s://%s", scheme, addr)
-	serve := srv.ListenAndServe
-	if cert != "" {
-		serve = func() error { return srv.ListenAndServeTLS(cert, key) }
-	}
-	if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	log.Printf("herd-remote listening on http://%s", addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }

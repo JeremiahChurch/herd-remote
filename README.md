@@ -249,8 +249,8 @@ can only send known-safe tokens to a pane.
 - **Caveat - plain HTTP:** the LAN hop is unencrypted HTTP, so the password and
   session cookie are visible to anyone who can sniff your LAN. The device-IP
   firewall scope above is the mitigation. If you want encryption, front it with a
-  reverse proxy that terminates TLS (or run it behind Tailscale) and set
-  `HERD_REMOTE_SECURE_COOKIE=1`, or use native TLS as described below. Authenticated users have full terminal authority by design - only give
+  reverse proxy that terminates TLS (or run it behind Tailscale) and set the cookie
+  `Secure`. Authenticated users have full terminal authority by design - only give
   the password to people you'd hand a keyboard.
 
 ## Quick start
@@ -408,7 +408,7 @@ user service. It builds before replacing the binary, restarts `herd-remote.servi
 and checks that the unit is active. Set `GO` to a Go executable if needed. Development
 browser checks run a separate build on a spare port with a temporary config folder.
 
-## File viewer and HTTPS
+## File viewer
 
 Set `HERD_REMOTE_FILES=1` to serve an optional read-only file viewer at `/files/`.
 It is off by default. `HERD_REMOTE_FILES_ADDR` defaults to `127.0.0.1:8790` and
@@ -432,25 +432,89 @@ set `HERD_REMOTE_FILES_ROOTS` to a JSON array of absolute folders, for example
 This setting only selects tappable paths; the viewer always enforces access.
 Paths in output from remote machines are interpreted on the viewer's machine.
 
-For native HTTPS, set both `HERD_REMOTE_TLS_CERT` and `HERD_REMOTE_TLS_KEY` to
-PEM file paths readable by the service. With neither set, HTTP remains the
-default. Setting just one fails startup. The same listener serves HTTPS instead
-of HTTP; it does not provide an HTTP redirect listener. Login cookies carry
-`Secure` on native TLS. A trusted HTTPS terminator can forward to loopback HTTP;
-set `HERD_REMOTE_SECURE_COOKIE=1` in that case. The application never trusts
-client-supplied forwarded headers to select the cookie or Origin scheme.
-Use a certificate trusted by the phone before using documents over the network.
-
-A private Tailscale Serve endpoint is a practical choice when both devices are
-on the tailnet: it supplies a trusted HTTPS name and forwards to herd-remote's
-loopback listener. Access rules should restrict it to the intended devices.
-An alternative is a DNS-validated certificate for a domain you control, with
-internal DNS resolving that name to the LAN hop. A private certificate authority
-also works after its root is installed on the phone. A self-signed leaf alone
-will not provide trusted playback. These are deployment choices; no DNS,
-firewall, exposure, or Tailscale changes are made by this code.
-
 Validation: `go test ./...` includes Node-based renderer injection tests (Node is
 required). To also exercise the real viewer's traversal and byte-range rules,
 run `HFV_TEST_VIEWER=/path/to/herd-file-viewer/viewer.py go test ./...` with the
 viewer's Python requirements installed.
+
+### Copy Markdown and open its Windows folder
+
+Markdown pages under `/files/view?path=...` have a wrapping toolbar:
+
+- **Copy Markdown** copies the exact source.
+- **Copy for Slack** converts headings and strong text to Slack's single-star
+  format, keeps task boxes, preserves code, and aligns pipe tables inside code
+  fences. Links become `label (https://...)`; Slack's API-only `<url|label>`
+  notation is not suitable for ordinary paste. This is a practical conversion,
+  not a complete Markdown parser. Reference links and nested lists stay as text.
+- **Copy selection as Markdown** converts the last selection in the document.
+  It handles basic headings, paragraphs, lists, emphasis, links and code. It does
+  not recover the original source spelling or complete table syntax.
+- **Copy Windows path** copies the path displayed beside the Linux path.
+  `/mnt/c/...` becomes `C:\...`; other paths use
+  `\\wsl.localhost\<WSL_DISTRO_NAME>\...`. The distro comes from the server's
+  environment. Paths that Windows cannot represent have no Windows button.
+
+Copy uses a selected temporary textarea and `execCommand('copy')` on the button
+click. It also tries the secure clipboard API if needed and available. On plain
+HTTP, including a numeric `10.x` origin where `navigator.clipboard` is missing,
+copy still works. A blocked clipboard exposes a visible textarea for manual copy.
+Source loading finishes before the two full-document buttons become enabled.
+The script has a fixed content-security-policy hash; document HTML still passes
+through the companion viewer's formatting allow-list.
+
+Use **Copy for Slack** for the converted text and **Copy Markdown** when exact
+source matters. Real Slack composer formatting remains unverified: the isolated
+Shuttle agent opened Slack signed out. No rich HTML copy is offered without that
+comparison. Slack preferences may affect whether pasted markup becomes formatting.
+
+**Open folder in Explorer** is available only when using a loopback URL on the
+server desktop, such as `http://127.0.0.1:8787/files/view?path=...`, with WSL
+interop and `/mnt/c/Windows/explorer.exe` available. The same login cookie protects
+`POST /files/open-folder?path=...`. It also requires an exact Origin and browser
+same-origin fetch metadata. There is no GET action. The path must be inside
+`HERD_REMOTE_FILES_ROOTS` and the companion viewer must accept an independent
+HEAD request for it. That retains the viewer's traversal, secret-name, regular-file,
+symlink and hard-link checks. The server then passes `/select,` and the Windows
+path as separate process arguments, without a shell. It opens Explorer on the
+server's Windows desktop and selects the file. It does not open the file itself.
+
+The LAN proxy can hide the client's original address, so a request to a LAN URL
+never qualifies as desktop access, including when that URL is opened on the same
+PC. Phones see only the copy buttons. Forwarded headers never grant access.
+Loopback URLs are appropriate only for a browser on this PC; an SSH-forwarded
+loopback session would still open Explorer here. Copy the Windows path when using
+a LAN URL. A `file://` link is blocked by browsers from HTTP pages, and a custom
+URL protocol would require a Windows registry change. Neither is installed.
+File validation and Explorer selection are separate operations; a concurrent
+rename can make selection fail. The action has a five-second timeout. Explorer's
+usual exit code 1 after dispatch is treated as a sent request, not proof of a
+visible window. Existing file access roots, login code and unit files are unchanged.
+
+Additional checks:
+
+```sh
+HFV_TEST_VIEWER=/home/jchurch/herd-file-viewer/viewer.py go test -race ./...
+go vet ./...
+```
+
+`testdata/viewer-browser-check.py` checks real copy and paste, selection, manual
+fallback, responsive layout and hidden Explorer controls at 1280 and 390 pixels.
+It uses an existing isolated Shuttle session and the opt-in synthetic
+`TestViewerWalkthrough` server. The test server never calls password/config
+loading or backend watchers. Start the companion viewer on a spare loopback port
+with only `testdata/viewer-copy` allowed, then set `HERD_REMOTE_FILES=1`, matching
+`HERD_REMOTE_FILES_ROOTS`, `VIEWER_WALKTHROUGH_ROOT`,
+`VIEWER_WALKTHROUGH_UPSTREAM=127.0.0.1:18790`, and
+`VIEWER_WALKTHROUGH_ADDR=10.255.255.254:18787` before running
+`go test -run '^TestViewerWalkthrough$' -v -timeout 30m`. Use a `10.x` address
+already assigned on the test machine. `/test-entry` creates a synthetic cookie
+in memory, so this test listener must never point at real report roots.
+
+```sh
+python3 testdata/viewer-browser-check.py <session-cdp-endpoint> http://10.255.255.254:18787
+```
+
+The deployment operator builds the merged checkout and restarts the existing
+service. No service is changed during development. Keep a backup of the current
+binary before replacement so rollback does not depend on rebuilding old source.
